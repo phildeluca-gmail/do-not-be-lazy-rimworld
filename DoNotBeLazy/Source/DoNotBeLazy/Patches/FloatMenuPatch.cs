@@ -385,6 +385,12 @@ namespace DoNotBeLazy.Patches
                     {
                         NoteOptionOff(def, cell, pawns, "left off", "too many greyed entries already shown (cap " + MaxFeedbackOptions + "): " + failReason);
                     }
+                    else if (silentRefusalNote != null)
+                    {
+                        // Q54: no reason from vanilla; log it so the option
+                        // never vanishes without a line.
+                        NoteOptionOff(def, cell, pawns, "left off - vanilla refused silently", silentRefusalNote);
+                    }
                     continue;
                 }
 
@@ -1088,6 +1094,69 @@ namespace DoNotBeLazy.Patches
             return def.workType != null && SupportedWorkTypeDefNames.Contains(def.workType.defName);
         }
 
+        // Q54: set by FindTargetWithJob when a scoped target was refused with
+        // no JobFailReason; the menu builder logs it. Main thread only.
+        private static string silentRefusalNote;
+
+        // Explains a silent refusal: the thing, then for up to 6 of the pawns
+        // that refused it, forbidden / CanReach / CanReserve. Runs once per
+        // option per click, only on the path where the option would vanish.
+        private static string DescribeSilentRefusal(Thing thing, List<Pawn> refusedBy)
+        {
+            try
+            {
+                var sb = new System.Text.StringBuilder();
+                sb.Append("vanilla refused silently: ").Append(thing.LabelShort).Append(" (").Append(thing.GetType().Name).Append(")");
+
+                if (thing is Blueprint bp)
+                {
+                    sb.Append(" needs ").Append(CostText(bp.TotalMaterialCost()));
+                }
+                else if (thing is Frame fr)
+                {
+                    sb.Append(" needs ").Append(CostText(fr.TotalMaterialCost()));
+                }
+
+                sb.Append("; refused by ").Append(refusedBy.Count).Append(" pawn(s)");
+                int shown = 0;
+                foreach (Pawn p in refusedBy)
+                {
+                    if (shown++ >= 6)
+                    {
+                        sb.Append("; ...");
+                        break;
+                    }
+
+                    sb.Append("; ").Append(p.LabelShort)
+                        .Append(" forbidden=").Append(thing.IsForbidden(p))
+                        .Append(" canReach=").Append(p.CanReach(thing, PathEndMode.Touch, Danger.Deadly))
+                        .Append(" canReserve=").Append(p.CanReserve(thing));
+                }
+
+                return sb.ToString();
+            }
+            catch (Exception ex)
+            {
+                return "vanilla refused silently (detail failed: " + ex.GetType().Name + ")";
+            }
+        }
+
+        private static string CostText(List<ThingDefCountClass> cost)
+        {
+            if (cost == null || cost.Count == 0)
+            {
+                return "nothing";
+            }
+
+            var parts = new List<string>();
+            foreach (ThingDefCountClass c in cost)
+            {
+                parts.Add(c.count + " " + c.thingDef.defName);
+            }
+
+            return string.Join(", ", parts.ToArray()) + " (availability not checked)";
+        }
+
         // vanilla only shows the base option when some selected pawn can
         // actually do the job on the clicked target - mirror that here so
         // the * option only shows up where the normal one would have.
@@ -1112,6 +1181,7 @@ namespace DoNotBeLazy.Patches
         {
             failReason = null;
             failThing = null;
+            silentRefusalNote = null;
 
             if (def.scanCells)
             {
@@ -1153,6 +1223,8 @@ namespace DoNotBeLazy.Patches
                 // reason (unreachable, cannot reserve) - kept aside and
                 // only spoken if nobody gave a real reason or took the job.
                 Thing silentHaulRefusal = null;
+                Thing silentFirstThing = null;
+                var silentPawns = new List<Pawn>();
 
                 foreach (Thing thing in thingsHere)
                 {
@@ -1244,6 +1316,22 @@ namespace DoNotBeLazy.Patches
                             {
                                 silentHaulRefusal = thing;
                             }
+
+                            // Q54: remember the first scoped thing vanilla
+                            // refused without a reason, and every pawn that
+                            // refused it. Logged once per option per click.
+                            if (scoped && !JobFailReason.HaveReason && !JobFailReason.Silent)
+                            {
+                                if (silentFirstThing == null)
+                                {
+                                    silentFirstThing = thing;
+                                }
+
+                                if (thing == silentFirstThing)
+                                {
+                                    silentPawns.Add(pawn);
+                                }
+                            }
                         }
                         catch
                         {
@@ -1260,6 +1348,13 @@ namespace DoNotBeLazy.Patches
                 {
                     failReason = "unreachable, or in use";
                     failThing = silentHaulRefusal;
+                }
+
+                // Q54: nothing gave a reason at all, so the option vanishes.
+                // Build the one-line explanation for the caller to log.
+                if (failReason == null && silentFirstThing != null)
+                {
+                    silentRefusalNote = DescribeSilentRefusal(silentFirstThing, silentPawns);
                 }
             }
 

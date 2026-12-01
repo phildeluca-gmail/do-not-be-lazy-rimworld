@@ -182,6 +182,34 @@ namespace DoNotBeLazy.Components
             });
         }
 
+        // True when the most recent END entry on this same thing (entries for
+        // other targets or no target, such as a Wait in between, are skipped)
+        // is Succeeded and falls inside the window.
+        private static bool PreviousEndedSucceededOn(Pawn pawn, Thing target)
+        {
+            if (target == null || !histories.TryGetValue(pawn, out History h) || h.count == 0)
+            {
+                return false;
+            }
+
+            int now = Find.TickManager.TicksGame;
+            for (int i = 1; i <= h.count; i++)
+            {
+                HistoryEntry e = h.entries[(h.next - i + HistorySize) % HistorySize];
+                if (now - e.tick > WindowTicks)
+                {
+                    return false;
+                }
+
+                if (e.isEnd && e.target.Thing == target)
+                {
+                    return e.condition == JobCondition.Succeeded;
+                }
+            }
+
+            return false;
+        }
+
         private static string DescribeHistory(Pawn pawn, int now)
         {
             if (!histories.TryGetValue(pawn, out History h) || h.count == 0)
@@ -295,6 +323,12 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            // 2026-11-30 ("fix the false alarm"): a restart right after the
+            // previous job on this same target ended Succeeded is work being
+            // done (a crematorium bill per corpse), not a loop. Read BEFORE
+            // this start is recorded, because Record makes it the newest entry.
+            bool afterSuccess = PreviousEndedSucceededOn(pawn, job.targetA.Thing);
+
             Record(pawn, new HistoryEntry
             {
                 tick = Find.TickManager.TicksGame,
@@ -333,6 +367,15 @@ namespace DoNotBeLazy.Components
                 }
 
                 streaks[pawn] = new Streak { target = target, count = 1, lastTick = now, firstTick = now, giver = giver };
+                return;
+            }
+
+            if (afterSuccess)
+            {
+                // Adds nothing to the count and does NOT refresh lastTick:
+                // refreshing it let the streak live for as long as the pawn
+                // kept succeeding, so a few non-success restarts spread over
+                // an evening at one workbench added up to the warning.
                 return;
             }
 
