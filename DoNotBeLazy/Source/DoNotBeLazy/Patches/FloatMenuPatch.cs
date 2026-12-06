@@ -82,11 +82,17 @@ namespace DoNotBeLazy.Patches
         // WorkGiver_DoBill, so a giverClass-based dedup was silently
         // collapsing every workstation type down to just one. Fixed by
         // reverting to this narrow, explicit denylist instead.
+        //
+        // 2026-12-06: the two Hauling copies are NO LONGER excluded. A pawn
+        // with Construction disabled but Hauling enabled (warcasket wearers)
+        // is refused by the Construction copy yet accepted by the Hauling
+        // copy, and the exclusion left such a selection with no deliver entry.
+        // Both copies are offered and DropDuplicateLabels merges them into one
+        // entry: pawns the Construction copy accepts keep it, the rest of the
+        // selection that the Hauling copy accepts take the Hauling copy.
         private static readonly HashSet<string> ExcludedDefNames = new HashSet<string>
         {
             "CookFillHopper",
-            "DeliverResourcesToFrames",
-            "DeliverResourcesToBlueprints",
         };
 
         // Built once on first right-click instead of walking the whole
@@ -302,7 +308,15 @@ namespace DoNotBeLazy.Patches
                     // priority 0" and "the pawn is drafted" came out as
                     // silent nothing - the whole point of the greyed-out
                     // entries was to stop that
-                    if (WantsSomethingHere(def, thingsHere, fireHere) && feedback.Count >= MaxFeedbackOptions)
+                    if (CoveredByEnabledCopy(sweepEntries, def, false))
+                    {
+                        // 2026-12-06 (section 59a): an earlier def already
+                        // offers this label enabled, and DropDuplicateLabels
+                        // would drop this greyed copy anyway - it must not
+                        // take one of the MaxFeedbackOptions slots first
+                        NoteOptionOff(def, cell, pawns, "left off", "the same entry is already offered enabled by another def");
+                    }
+                    else if (WantsSomethingHere(def, thingsHere, fireHere) && feedback.Count >= MaxFeedbackOptions)
                     {
                         NoteOptionOff(def, cell, pawns, "left off", "too many greyed entries already shown (cap " + MaxFeedbackOptions + ")");
                     }
@@ -376,7 +390,11 @@ namespace DoNotBeLazy.Patches
                 // after the player picks an option, never before.
                 if (!target.IsValid)
                 {
-                    if (failReason != null && feedback.Count < MaxFeedbackOptions)
+                    if (failReason != null && CoveredByEnabledCopy(sweepEntries, def, false))
+                    {
+                        NoteOptionOff(def, cell, pawns, "left off", "the same entry is already offered enabled by another def: " + failReason);
+                    }
+                    else if (failReason != null && feedback.Count < MaxFeedbackOptions)
                     {
                         AddFeedback(feedback, sweepEntries, def, failThing?.LabelShort, failReason);
                         NoteOptionOff(def, cell, pawns, "greyed", (failThing?.LabelShort ?? "target") + ": " + failReason);
@@ -402,7 +420,7 @@ namespace DoNotBeLazy.Patches
                 // "I clicked the firefoam and they cleaned everything except
                 // the firefoam" is exactly the report this is here to
                 // prevent.
-                if (failReason != null && feedback.Count < MaxFeedbackOptions)
+                if (failReason != null && feedback.Count < MaxFeedbackOptions && !CoveredByEnabledCopy(sweepEntries, def, true))
                 {
                     AddFeedback(feedback, sweepEntries, def, failThing?.LabelShort, failReason);
                     NoteOptionOff(def, cell, pawns, "greyed (option itself is on offer)", (failThing?.LabelShort ?? "a thing here") + ": " + failReason);
@@ -422,9 +440,11 @@ namespace DoNotBeLazy.Patches
                 WorkGiverDef capturedDef = def;
                 LocalTargetInfo capturedTarget = target;
                 Map capturedMap = map;
-                var sweepOption = new FloatMenuOption(
-                    "* " + label,
-                    () =>
+                // The order's action takes the pawn list as a parameter so
+                // DropDuplicateLabels can run it for a subset of pawns when
+                // two copies of the same giver are merged into one entry
+                // (2026-12-06, architecture doc section 59a).
+                Action<List<Pawn>> runOrder = orderPawns =>
                     {
                         SweepManager mgr = capturedMap.GetComponent<SweepManager>();
                         if (mgr == null)
@@ -468,21 +488,22 @@ namespace DoNotBeLazy.Patches
                         {
                             Logger.Message($"order click: * {capturedDef.defName}: {removedNote}");
                         }
-                        Logger.Order($"order click: * {capturedDef.defName} on {capturedTarget} for {eligiblePawns.Count} pawn(s) - {keys}; "
+                        Logger.Order($"order click: * {capturedDef.defName} on {capturedTarget} for {orderPawns.Count} pawn(s) - {keys}; "
                             + $"game's own read (IsDownEvent, includes the physical key) = {queueOrder}; decision: {(queueOrder ? "QUEUE behind each pawn's current order" : "REPLACE each pawn's current order")}");
                         SweepManager.LastClickKeys = keys;
                         try
                         {
-                            mgr.BeginSweep(eligiblePawns, capturedTarget, capturedDef, queueOrder);
+                            mgr.BeginSweep(orderPawns, capturedTarget, capturedDef, queueOrder);
                         }
                         finally
                         {
                             SweepManager.LastClickKeys = null;
                         }
-                    },
-                    MenuOptionPriority.Low);
+                    };
+                List<Pawn> capturedPawns = eligiblePawns;
+                var sweepOption = new FloatMenuOption("* " + label, () => runOrder(capturedPawns), MenuOptionPriority.Low);
                 options.Add(sweepOption);
-                sweepEntries.Add(new SweepEntry { Option = sweepOption, Def = def, Key = "* " + label, Enabled = true });
+                sweepEntries.Add(new SweepEntry { Option = sweepOption, Def = def, Key = "* " + label, Enabled = true, Pawns = capturedPawns, Run = runOrder });
             }
 
             DropDuplicateLabels(sweepEntries, options, feedback, pawns, cell);
@@ -688,6 +709,8 @@ namespace DoNotBeLazy.Patches
             public string Key;
             public bool Enabled;
             public bool Handled;
+            public List<Pawn> Pawns;
+            public Action<List<Pawn>> Run;
         }
 
         private static void AddFeedback(List<FloatMenuOption> feedback, List<SweepEntry> entries, WorkGiverDef def, string subject, string reason)
@@ -736,7 +759,14 @@ namespace DoNotBeLazy.Patches
                 for (int j = i; j < entries.Count; j++)
                 {
                     SweepEntry e = entries[j];
-                    if (e.Key == first.Key && e.Enabled) { keep = e; break; }
+                    if (e.Key != first.Key || !e.Enabled) continue;
+                    // a Hauling-tagged copy is only the keeper when no other
+                    // enabled copy exists (2026-12-06)
+                    if (keep == null || (IsHaulingDef(keep.Def) && !IsHaulingDef(e.Def))) keep = e;
+                }
+                if (keep != null)
+                {
+                    MergeEnabledCopies(entries, keep, options, i);
                 }
                 if (keep == null)
                 {
@@ -767,6 +797,142 @@ namespace DoNotBeLazy.Patches
                     NoteOptionOff(e.Def, cell, pawns, "dropped as duplicate label", e.Key + " also offered by " + keep.Def.defName + (keep.Enabled ? " (enabled)" : " (greyed)") + "; dropped " + e.Def.defName);
                 }
             }
+        }
+
+        private static bool IsHaulingDef(WorkGiverDef def)
+        {
+            return def.workType != null && def.workType.defName == "Hauling";
+        }
+
+        // 2026-12-06 (section 59a). True when an enabled entry of ANOTHER def
+        // with the label AddFeedback would give this def is already in the
+        // list, and DropDuplicateLabels would keep that entry over this one.
+        // Against a greyed def any enabled copy wins; when this def is itself
+        // enabled (its "refused although on offer" entry), a non-Hauling copy
+        // wins and a Hauling copy wins only over another Hauling copy, the
+        // keeper rule in DropDuplicateLabels. Such an entry would be dropped later,
+        // so it must not take a MaxFeedbackOptions slot now. Allocates one
+        // string, and only on the greyed path.
+        private static bool CoveredByEnabledCopy(List<SweepEntry> entries, WorkGiverDef def, bool defEnabled)
+        {
+            if (entries.Count == 0)
+            {
+                return false;
+            }
+
+            string key = "* " + (def.label.NullOrEmpty() ? def.defName : def.label.CapitalizeFirst()) + " until done";
+            bool hauling = IsHaulingDef(def);
+            foreach (SweepEntry e in entries)
+            {
+                if (e.Enabled && e.Def != def && e.Key == key && (!defEnabled || hauling || !IsHaulingDef(e.Def)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // 2026-12-06 (architecture section 59a). Two enabled copies of one
+        // order (Construction and Hauling "deliver resources", the Art copy)
+        // may each accept pawns the other refuses. One entry is shown; pawns
+        // the keeper accepts stay on the keeper, every other selected pawn
+        // that another enabled copy accepts is ordered through that copy.
+        // Each copy becomes its own sweep order on its own pawn subset - one
+        // order holds one WorkGiverDef, so a mixed group is a few orders
+        // started by the single click. Replaces keep.Option in place.
+        private static void MergeEnabledCopies(List<SweepEntry> entries, SweepEntry keep, List<FloatMenuOption> options, int from)
+        {
+            List<KeyValuePair<SweepEntry, List<Pawn>>> extra = null;
+            var claimed = new HashSet<Pawn>(keep.Pawns);
+            for (int j = from; j < entries.Count; j++)
+            {
+                SweepEntry e = entries[j];
+                if (e == keep || e.Key != keep.Key || !e.Enabled || e.Def == keep.Def || e.Pawns == null || e.Run == null)
+                {
+                    continue;
+                }
+
+                var subset = new List<Pawn>();
+                foreach (Pawn p in e.Pawns)
+                {
+                    if (claimed.Add(p)) subset.Add(p);
+                }
+
+                if (subset.Count > 0)
+                {
+                    if (extra == null) extra = new List<KeyValuePair<SweepEntry, List<Pawn>>>();
+                    extra.Add(new KeyValuePair<SweepEntry, List<Pawn>>(e, subset));
+                }
+            }
+
+            if (extra == null || keep.Run == null)
+            {
+                return;
+            }
+
+            var parts = new List<KeyValuePair<WorkGiverDef, List<Pawn>>>();
+            parts.Add(new KeyValuePair<WorkGiverDef, List<Pawn>>(keep.Def, keep.Pawns));
+            foreach (var kv in extra)
+            {
+                parts.Add(new KeyValuePair<WorkGiverDef, List<Pawn>>(kv.Key.Def, kv.Value));
+            }
+
+            var runs = new List<Action<List<Pawn>>> { keep.Run };
+            foreach (var kv in extra) runs.Add(kv.Key.Run);
+
+            // one summary line per click, naming which copy each pawn uses
+            string summary = null;
+            try
+            {
+                var bits = new List<string>();
+                foreach (var part in parts)
+                {
+                    var names = new List<string>();
+                    foreach (Pawn p in part.Value) names.Add(p.LabelShort);
+                    bits.Add(part.Key.defName + " (" + part.Key.workType?.defName + "): " + string.Join(", ", names.ToArray()));
+                }
+
+                summary = string.Join("; ", bits.ToArray());
+            }
+            catch (Exception)
+            {
+                summary = "(names unavailable)";
+            }
+
+            var partList = parts;
+            var runList = runs;
+            string label = keep.Key;
+            var merged = new FloatMenuOption(
+                label,
+                () =>
+                {
+                    Logger.Order($"order click: {label} is a mixed group - one order per copy: {summary}");
+                    for (int k = 0; k < partList.Count; k++)
+                    {
+                        try
+                        {
+                            runList[k](partList[k].Value);
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warning($"{label}: starting the {partList[k].Key.defName} part failed - the other parts are still started: {ex}");
+                        }
+                    }
+                },
+                MenuOptionPriority.Low);
+
+            int idx = options.IndexOf(keep.Option);
+            if (idx >= 0)
+            {
+                options[idx] = merged;
+            }
+            else
+            {
+                options.Add(merged);
+            }
+
+            keep.Option = merged;
         }
 
         private static FloatMenuOption DisabledOption(WorkGiverDef def, string subject, string reason)
