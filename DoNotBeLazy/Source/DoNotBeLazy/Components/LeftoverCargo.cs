@@ -405,6 +405,10 @@ namespace DoNotBeLazy.Components
             if (cur != null && cur.loadID == row.jobId && cur.def == DnblJobDefOf.StuffAndHaul && pawn.jobs.curDriver != null)
             {
                 HookRunning(pawn, cur, p, pawn.jobs.curDriver);
+                // 2026-12-07: the mod-issued stamp is memory only. Without it
+                // SafetyNet and a sweep's foreign-job check read this forced
+                // job as the player's own order after a load.
+                SweepManager.NoteModIssued(cur);
                 Logger.Order($"ORDER {p.orderId} resumed: {name} leftover bulk delivery after game load - already running, {p.things.Count} stacks");
                 return;
             }
@@ -419,6 +423,7 @@ namespace DoNotBeLazy.Components
                     {
                         p.job = queued;
                         pending[queued] = p;
+                        SweepManager.NoteModIssued(queued);
                         Logger.Order($"ORDER {p.orderId} resumed: {name} leftover bulk delivery after game load - still queued behind {pawn.CurJob?.def?.defName ?? "no job"}, {p.things.Count} stacks");
                         return;
                     }

@@ -74,11 +74,29 @@ namespace DoNotBeLazy.Components
         // ticks" guard. Colony-wide that session: 1386 Incompletable against
         // 4466 Succeeded.
         //
-        // The count is per ORDER, not per pawn, on purpose. A target that
-        // one pawn cannot use is usually one no pawn can use, and the
-        // failures were spread across the whole sweep rather than
-        // concentrated on one colonist.
-        public Dictionary<LocalTargetInfo, int> TargetFailures { get; } = new Dictionary<LocalTargetInfo, int>();
+        // Order 163.1a, 2026-12-07: "Count failures per pawn; end line says
+        // targets were dropped after failures." Counted per PAWN per target
+        // now, not per order. On 2026-12-06 two pawns failed the same unbuilt
+        // frame in the same ticks, the per-order cap of 3 was hit inside four
+        // ticks, the frame left the pool for everyone and two orders ended
+        // "nothing left" with the frame never built. A target is refused for
+        // the pawn that failed it MaxTargetFailures times; it leaves the pool
+        // for the whole order only when every pawn currently on the order has
+        // failed it that often (Dropped, DroppedTargets). At most one failure
+        // is counted per pawn per target per tick. Not saved (SweepOrder is
+        // not scribed), so no save compatibility question.
+        public Dictionary<Pawn, Dictionary<LocalTargetInfo, TargetFailureInfo>> PawnTargetFailures { get; }
+            = new Dictionary<Pawn, Dictionary<LocalTargetInfo, TargetFailureInfo>>();
+
+        // Targets retired for the whole order, in the order they were dropped.
+        public HashSet<LocalTargetInfo> Dropped { get; } = new HashSet<LocalTargetInfo>();
+        public List<LocalTargetInfo> DroppedTargets { get; } = new List<LocalTargetInfo>();
+
+        public class TargetFailureInfo
+        {
+            public int Count;
+            public int LastTick = -1;
+        }
 
         // Scanner orders only: the highest daysWorkingSinceLastFinding seen
         // on this station so far. A find resets that field to zero, so the
@@ -163,8 +181,8 @@ namespace DoNotBeLazy.Components
         private const int MaxConsecutiveFailures = 8;
 
         // How many recoverable failures one target may cost the sweep before
-        // it is dropped for good. Added 2026-09-07 - see
-        // SweepOrder.TargetFailures. Three rather than one because a
+        // it is dropped for good. Added 2026-09-07; per pawn since order
+        // 163.1a - see SweepOrder.PawnTargetFailures. Three rather than one because a
         // genuinely transient failure exists: a blueprint whose cell is
         // briefly occupied, a haul destination a teammate is standing on.
         // Three consecutive is not transient.
@@ -511,7 +529,10 @@ namespace DoNotBeLazy.Components
                 // Q39, 2026-11-15, by order: Rest rose past its threshold while
                 // the pawn sleeps on a vanilla LayDown; the order waits until
                 // the pawn wakes on its own.
-                if (cur != null && cur.def == JobDefOf.LayDown && paused.sawLowRest)
+                // Q169, 2026-12-08: any vanilla LayDown holds the resume too, not
+                // only one that began with Rest low - schedule sleep may pause
+                // a * order; the pause resumes it once the pawn is up.
+                if (cur != null && cur.def == JobDefOf.LayDown && (paused.sawLowRest || IsVanillaLayDown(cur)))
                 {
                     if (paused.holdLoggedId != cur.loadID)
                     {
@@ -597,6 +618,10 @@ namespace DoNotBeLazy.Components
         // reporting it - reinstated once that fix was narrowed). See
         // TryReportForeignJob.
         private readonly Dictionary<Pawn, Job> lastReportedForeignJob = new Dictionary<Pawn, Job>();
+        // 2026-12-08: pawns whose held order was taken over by vanilla's own
+        // rest (LayDown from the timetable's Sleep slot, not our nap). The value
+        // is the interrupting job's description for the resume line.
+        private readonly Dictionary<Pawn, string> vanillaRestInterruption = new Dictionary<Pawn, string>();
 
         // Section 35: a shift-queued bench order whose bench another pawn
         // holds has no retry clock, so it waits for the pawn's current job to
@@ -801,18 +826,47 @@ namespace DoNotBeLazy.Components
             // so only the fact is saved; the job the pawn is on after load is
             // the same one and is re-adopted as the awaited job.
             public bool awaitingCurrent;
+            // 2026-12-07, order "Fix the order. I thought you were tagging all
+            // dnbl orders so they could be picked up between saves/loads.":
+            // loadIDs of the pawn's running and queued jobs that carried the
+            // mod-issued stamp at save. Job.ExposeData saves loadID (verified in
+            // lib\Assembly-CSharp.dll), so after a load the same jobs are
+            // re-stamped exactly, whatever target slot holds the order's target.
+            public List<int> issuedJobIds;
+            // loadID of ourJob when it sat in the pawn's job queue at save
+            // (ourJobId covers only the running job).
+            public int ourQueuedJobId = -1;
+            // True on every row saved by a build that writes issuedJobIds.
+            // Such a row is exact: only the tagged jobs are re-marked after
+            // a load. The target-based guess (IsRestoredOwnStep) is for older
+            // saves only - on a tagged save it would re-mark a job the
+            // player queued on a target inside the order's area as the
+            // order's own, and the order would outlive the player's order.
+            public bool tagsSaved;
+            // Q169, 2026-12-08: vanilla rest had taken the pawn off the order
+            // and the order was waiting to take it back (vanillaRestInterruption).
+            // Saved so a pawn already up at save, but not yet back on the
+            // order, is still sent back after a load.
+            public string restInterruptedBy;
 
             public void ExposeData()
             {
                 Scribe_References.Look(ref pawn, "pawn");
                 Scribe_Values.Look(ref pausedNeed, "pausedNeed");
                 Scribe_Values.Look(ref ourJobId, "ourJobId", -1);
+                Scribe_Values.Look(ref ourQueuedJobId, "ourQueuedJobId", -1);
+                Scribe_Values.Look(ref tagsSaved, "tagsSaved", false);
+                if (Scribe.mode != LoadSaveMode.Saving || (issuedJobIds != null && issuedJobIds.Count > 0))
+                {
+                    Scribe_Collections.Look(ref issuedJobIds, "issuedJobIds", LookMode.Value);
+                }
                 Scribe_Values.Look(ref ourJobDef, "ourJobDef");
                 if (Scribe.mode != LoadSaveMode.Saving || (heldSteps != null && heldSteps.Count > 0))
                 {
                     Scribe_Collections.Look(ref heldSteps, "heldSteps", LookMode.Deep);
                 }
                 Scribe_Values.Look(ref awaitingCurrent, "awaitingCurrent", false);
+                Scribe_Values.Look(ref restInterruptedBy, "restInterruptedBy");
                 Scribe_Values.Look(ref active, "active", -1);
                 Scribe_Values.Look(ref orderId, "orderId");
                 Scribe_Values.Look(ref started, "started", false);
@@ -890,6 +944,16 @@ namespace DoNotBeLazy.Components
                 if (ourJob.TryGetValue(pawn, out Job handedOutDef) && handedOutDef?.def != null)
                 {
                     row.ourJobDef = handedOutDef.def.defName;
+                    if (JobIsQueued(pawn, handedOutDef))
+                    {
+                        row.ourQueuedJobId = handedOutDef.loadID;
+                    }
+                }
+                row.issuedJobIds = IssuedJobIds(pawn);
+                row.tagsSaved = true;
+                if (vanillaRestInterruption.TryGetValue(pawn, out string restBy))
+                {
+                    row.restInterruptedBy = restBy;
                 }
                 if (awaitingCurrentJob.TryGetValue(pawn, out Job awaitedNow) && awaitedNow != null && ReferenceEquals(awaitedNow, pawn.jobs?.curJob))
                 {
@@ -1010,6 +1074,15 @@ namespace DoNotBeLazy.Components
 
             try
             {
+                RestoreRestInterruptions(rows);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Restoring rest interruptions after load threw {ex.GetType().Name}: {ex.Message}");
+            }
+
+            try
+            {
                 StampRestoredJobs(rows);
             }
             catch (Exception ex)
@@ -1063,28 +1136,73 @@ namespace DoNotBeLazy.Components
                 }
 
                 int stampedQueued = 0;
+                int byTag = 0;
                 bool stampedRunning = false;
                 Job current = pawn.jobs.curJob;
                 WorkGiver_Scanner scanner = order.WorkGiverDef?.Worker as WorkGiver_Scanner;
-                if (current != null && ((current.playerForced && row.ourJobId >= 0 && current.loadID == row.ourJobId)
-                    || IsRestoredOwnStep(pawn, current, order, scanner, row.ourJobDef)))
+                if (current != null && WasTaggedAtSave(row, current))
+                {
+                    NoteModIssued(current);
+                    stampedRunning = true;
+                    byTag++;
+                }
+                else if (current != null && ((current.playerForced && row.ourJobId >= 0 && current.loadID == row.ourJobId)
+                    || (!row.tagsSaved && IsRestoredOwnStep(pawn, current, order, scanner, row.ourJobDef))))
                 {
                     NoteModIssued(current);
                     stampedRunning = true;
                 }
 
+                // ourJob sitting in the queue at save (a forced job queued ahead
+                // of it, M Tranca 2026-12-07): put it back, so TryReportForeignJob
+                // reads the job ahead as queued ahead of the order, not a takeover.
+                // Saves made before job tags were saved fall back to the first own step in
+                // the queue when the running job is not the order's.
+                Job queuedOurs = null;
+                Job firstOwnQueued = null;
                 JobQueue queue = pawn.jobs.jobQueue;
                 for (int i = 0; queue != null && i < queue.Count; i++)
                 {
                     Job queued = queue[i]?.job;
-                    if (IsRestoredOwnStep(pawn, queued, order, scanner, row.ourJobDef))
+                    if (queued == null)
+                    {
+                        continue;
+                    }
+
+                    bool tagged = WasTaggedAtSave(row, queued);
+                    if (tagged || (!row.tagsSaved && IsRestoredOwnStep(pawn, queued, order, scanner, row.ourJobDef)))
                     {
                         NoteModIssued(queued);
                         stampedQueued++;
+                        if (tagged)
+                        {
+                            byTag++;
+                        }
+                        if (firstOwnQueued == null && IsOwnOrderStep(pawn, queued))
+                        {
+                            firstOwnQueued = queued;
+                        }
+                        if (row.ourQueuedJobId >= 0 && queued.loadID == row.ourQueuedJobId)
+                        {
+                            queuedOurs = queued;
+                        }
                     }
                 }
 
-                Logger.Message($"{pawn.LabelShort}: after game load re-marked as this order's own steps: running job {(stampedRunning ? "yes" : "no")} ({DescribeJob(current)}), {stampedQueued} of {queue?.Count ?? 0} queued");
+                if (queuedOurs == null && !row.tagsSaved && !stampedRunning)
+                {
+                    queuedOurs = firstOwnQueued;
+                }
+                bool queuedReadopted = false;
+                if (queuedOurs != null && !(ourJob.TryGetValue(pawn, out Job ourNow) && ourNow != null))
+                {
+                    ourJob[pawn] = queuedOurs;
+                    queuedReadopted = true;
+                }
+
+                Logger.Message($"{pawn.LabelShort}: after game load re-marked as this order's own steps: running job {(stampedRunning ? "yes" : "no")} ({DescribeJob(current)}), {stampedQueued} of {queue?.Count ?? 0} queued"
+                    + (row.tagsSaved ? $" ({byTag} by the tag saved with the game)" : " (save made before job tags were saved: matched by target)")
+                    + (queuedReadopted ? $"; the order's job is queued ({DescribeJob(queuedOurs)})" : ""));
             }
         }
 
@@ -1118,28 +1236,139 @@ namespace DoNotBeLazy.Components
                 return false;
             }
 
-            try
+            // 2026-12-07 (Lady DNBL-2242-540, Lee/Clever/Mabrei/Brinbustma
+            // CleanFilth, M Tranca): the order's target is not always targetA.
+            // A haul to a blueprint names it as targetB (HaulToContainer); a
+            // vanilla Clean holds its filth in targetQueueA with targetA empty
+            // (WorkGiver_CleanFilth.JobOnThing, verified in lib\Assembly-CSharp.dll).
+            // Every slot is tested now: A, B, C and both target queues. Only a
+            // target inside the order's own area counts (and, for a split order
+            // such as chop wood or cut plants, one its filter accepts), so a
+            // forced job on something elsewhere still ends the order. This is
+            // the fallback for saves without issuedJobIds; those are exact.
+            foreach (LocalTargetInfo t in JobTargets(job))
             {
-                LocalTargetInfo t = job.targetA;
-                bool retest = t.HasThing ? scanner.HasJobOnThing(pawn, t.Thing, true)
-                    : t.IsValid && scanner.HasJobOnCell(pawn, t.Cell, true);
-                if (retest)
+                if (!InOrderScope(order, t))
                 {
-                    return true;
+                    continue;
                 }
 
-                if (ourJobDef != null && job.def.defName == ourJobDef && t.IsValid
-                    && (!t.HasThing || scanner.PotentialWorkThingRequest.Accepts(t.Thing)))
+                try
                 {
-                    return true;
-                }
+                    if (order.WorkstationTarget != null && t.HasThing && t.Thing == order.WorkstationTarget)
+                    {
+                        return true;
+                    }
 
-                return false;
+                    bool retest = t.HasThing ? scanner.HasJobOnThing(pawn, t.Thing, true)
+                        : scanner.HasJobOnCell(pawn, t.Cell, true);
+                    if (retest)
+                    {
+                        return true;
+                    }
+
+                    if (ourJobDef != null && job.def.defName == ourJobDef
+                        && (!t.HasThing || scanner.PotentialWorkThingRequest.Accepts(t.Thing)))
+                    {
+                        return true;
+                    }
+                }
+                catch (Exception)
+                {
+                    // a vanilla worker refusing an odd target by throwing is a "no" for that slot
+                }
             }
-            catch (Exception)
+
+            return false;
+        }
+
+        // True when this job's loadID was saved as carrying the mod-issued stamp.
+        private static bool WasTaggedAtSave(SavedPawn row, Job job)
+        {
+            return job != null && row?.issuedJobIds != null && row.issuedJobIds.Contains(job.loadID);
+        }
+
+        // loadIDs of the pawn's running and queued jobs this mod issued, for the save.
+        private static List<int> IssuedJobIds(Pawn pawn)
+        {
+            List<int> ids = null;
+            Job current = pawn.jobs?.curJob;
+            if (IsModIssued(current))
+            {
+                ids = new List<int> { current.loadID };
+            }
+
+            JobQueue queue = pawn.jobs?.jobQueue;
+            for (int i = 0; queue != null && i < queue.Count; i++)
+            {
+                Job queued = queue[i]?.job;
+                if (IsModIssued(queued))
+                {
+                    (ids ?? (ids = new List<int>())).Add(queued.loadID);
+                }
+            }
+
+            return ids;
+        }
+
+        // Every valid target the job names: A, B, C, then the two target queues.
+        private static IEnumerable<LocalTargetInfo> JobTargets(Job job)
+        {
+            LocalTargetInfo[] slots = { job.targetA, job.targetB, job.targetC };
+            foreach (LocalTargetInfo t in slots)
+            {
+                if (t.IsValid)
+                {
+                    yield return t;
+                }
+            }
+
+            foreach (List<LocalTargetInfo> queue in new[] { job.targetQueueA, job.targetQueueB })
+            {
+                if (queue == null)
+                {
+                    continue;
+                }
+                foreach (LocalTargetInfo t in queue)
+                {
+                    if (t.IsValid)
+                    {
+                        yield return t;
+                    }
+                }
+            }
+        }
+
+        // Inside the order's own reach: a station order covers anything (the
+        // station and its bill decide); an area order covers ScanRadius around
+        // ScanCenter (the same circle its pool and rescans are built from) and,
+        // for a thing, its TargetFilter when it has one.
+        private static bool InOrderScope(SweepOrder order, LocalTargetInfo t)
+        {
+            if (!t.IsValid || (t.HasThing && t.Thing.Destroyed))
             {
                 return false;
             }
+            if (order.WorkstationTarget != null)
+            {
+                return true;
+            }
+            if (t.HasThing && order.TargetFilter != null && !order.TargetFilter(t.Thing))
+            {
+                return false;
+            }
+            if (order.ScanRadius <= 0)
+            {
+                return true;
+            }
+
+            IntVec3 cell = t.HasThing ? t.Thing.PositionHeld : t.Cell;
+            if (t.HasThing)
+            {
+                CellRect rect = t.Thing.Spawned ? t.Thing.OccupiedRect() : CellRect.SingleCell(cell);
+                return rect.ClosestDistSquaredTo(order.ScanCenter) <= order.ScanRadius * order.ScanRadius;
+            }
+            return (cell - order.ScanCenter).LengthHorizontalSquared <= order.ScanRadius * order.ScanRadius;
         }
 
         // Section 35 item 6. Run after RestoreOrders (kept separate so that
@@ -1166,6 +1395,24 @@ namespace DoNotBeLazy.Components
 
                 awaitingCurrentJob[pawn] = current;
                 Logger.Message($"{pawn.LabelShort}: after game load the queued order is again waiting on {DescribeJob(current)}");
+            }
+        }
+
+        // Q169: put back the "order waits for the pawn to get up" marks. A pawn
+        // still lying down after load would be re-marked by TryReportForeignJob
+        // anyway; this covers one already up at save.
+        private void RestoreRestInterruptions(List<SavedPawn> rows)
+        {
+            foreach (SavedPawn row in rows)
+            {
+                Pawn pawn = row?.pawn;
+                if (row?.restInterruptedBy == null || pawn == null || !activeSweeps.ContainsKey(pawn))
+                {
+                    continue;
+                }
+
+                vanillaRestInterruption[pawn] = row.restInterruptedBy;
+                Logger.Message($"{pawn.LabelShort}: after game load the order again waits to take the pawn back after the interruption by {row.restInterruptedBy}");
             }
         }
 
@@ -1469,13 +1716,25 @@ namespace DoNotBeLazy.Components
             int now = Find.TickManager.TicksGame;
             if (modIssuedJobs.Count > 64)
             {
+                // 2026-12-07: a mark is never pruned while its job is still a
+                // pawn's running or queued job - a queued order step can wait
+                // longer than ModIssuedJobTicks, and an unmarked job is not
+                // saved as the order's (IssuedJobIds) and reads as the
+                // player's own after a load. A stale entry (the pooled Job
+                // was reused under a new loadID) goes at once.
                 List<Job> old = new List<Job>();
                 foreach (KeyValuePair<Job, KeyValuePair<int, int>> entry in modIssuedJobs)
                 {
-                    if (now - entry.Value.Value > ModIssuedJobTicks)
+                    if (entry.Key == null || entry.Value.Key != entry.Key.loadID || now - entry.Value.Value > ModIssuedJobTicks)
                     {
                         old.Add(entry.Key);
                     }
+                }
+
+                if (old.Count > 0)
+                {
+                    HashSet<Job> live = LivePlayerJobs();
+                    old.RemoveAll(j => j != null && live.Contains(j) && modIssuedJobs[j].Key == j.loadID);
                 }
 
                 foreach (Job gone in old)
@@ -1485,6 +1744,36 @@ namespace DoNotBeLazy.Components
             }
 
             modIssuedJobs[job] = new KeyValuePair<int, int>(job.loadID, now);
+        }
+
+        // Running and queued jobs of every player-faction pawn on every map.
+        // Built only when NoteModIssued has marks old enough to prune.
+        private static HashSet<Job> LivePlayerJobs()
+        {
+            var live = new HashSet<Job>();
+            foreach (Map map in Find.Maps)
+            {
+                foreach (Pawn p in map.mapPawns.SpawnedPawnsInFaction(Faction.OfPlayer))
+                {
+                    if (p.jobs == null)
+                    {
+                        continue;
+                    }
+                    if (p.jobs.curJob != null)
+                    {
+                        live.Add(p.jobs.curJob);
+                    }
+                    JobQueue queue = p.jobs.jobQueue;
+                    for (int i = 0; queue != null && i < queue.Count; i++)
+                    {
+                        if (queue[i]?.job != null)
+                        {
+                            live.Add(queue[i].job);
+                        }
+                    }
+                }
+            }
+            return live;
         }
 
         public static bool GiveJob(Pawn pawn, Job job, bool appendBehindCurrentJob = false, string forcedKind = null)
@@ -1942,6 +2231,7 @@ namespace DoNotBeLazy.Components
         {
             if (!activeSweeps.TryGetValue(pawn, out SweepOrder order))
             {
+                vanillaRestInterruption.Remove(pawn);
                 return;
             }
 
@@ -1999,7 +2289,36 @@ namespace DoNotBeLazy.Components
             if (current != null && ReferenceEquals(current, mine))
             {
                 lastReportedForeignJob.Remove(pawn);
+                vanillaRestInterruption.Remove(pawn);
                 return;
+            }
+
+            // 2026-12-08: vanilla's own LayDown (timetable Sleep slot, Rest above our
+            // pause threshold) took the pawn off the order. Remember it; once the
+            // pawn is up and free, hand the order's work back. Famous, art bench,
+            // DNBL-2238-207: Toils_Recipe.DoRecipeWork calls CheckForJobOverride
+            // every 1000 ticks on an unfinished-thing bill (verified in
+            // lib\Assembly-CSharp.dll), JobGiver_GetRest scores 8 in a Sleep hour,
+            // and the swap goes through StartJob -> CleanupCurrentJob, so no job
+            // end of ours is ever heard. LayDown's toil never completes on its own
+            // either (ToilCompleteMode.Never; it is replaced the same way when the
+            // pawn wakes), so the pawn came back on vanilla work, never idle, and
+            // nothing sent it back. Q169, 2026-12-08: sleep may pause a * order,
+            // never end it.
+            string restWait = null;
+            if (vanillaRestInterruption.TryGetValue(pawn, out string interruptedBy))
+            {
+                restWait = RestResumeBlocker(pawn, current);
+                if (restWait == null)
+                {
+                    vanillaRestInterruption.Remove(pawn);
+                    lastReportedForeignJob.Remove(pawn);
+                    Logger.Message($"{pawn.LabelShort}: the {order.WorkGiverDef.defName} order"
+                        + (order.WorkstationTarget != null ? $" at {order.WorkstationTarget.LabelShort}" : "")
+                        + $" resumes after the interruption by {interruptedBy}; pawn {(current == null ? "has no job" : "is on " + DescribeJob(current) + " from " + DescribeJobSource(current))}");
+                    AssignNextTask(pawn, order, $"the interruption by {interruptedBy}", false, true);
+                    return;
+                }
             }
 
             // Vanilla driving the pawn on its own without an order behind
@@ -2007,20 +2326,96 @@ namespace DoNotBeLazy.Components
             // before this fix. One line per distinct foreign job, not one
             // per 60-tick poll: the same job running on for minutes writes
             // once.
-            lastReportedForeignJob.TryGetValue(pawn, out Job lastReported);
-            if (current != null && ReferenceEquals(current, lastReported))
+            // 2026-12-08 review: "no job" counts as the same job too, so a pawn
+            // left jobless (with jobs queued, which TryResumeIdle waits on) is
+            // not reported every poll.
+            if (lastReportedForeignJob.TryGetValue(pawn, out Job lastReported) && ReferenceEquals(current, lastReported))
             {
                 return;
             }
 
             lastReportedForeignJob[pawn] = current;
+            if (IsVanillaLayDown(current))
+            {
+                interruptedBy = $"{DescribeJob(current)} from {DescribeJobSource(current)}";
+                vanillaRestInterruption[pawn] = interruptedBy;
+                restWait = "the pawn is lying down";
+            }
             string now = current == null
                 ? "has no job at all"
                 : $"is on {DescribeJob(current)} from {DescribeJobSource(current)}";
             Logger.Message($"{pawn.LabelShort}: we still hold the {order.WorkGiverDef.defName} order"
                 + (order.WorkstationTarget != null ? $" at {order.WorkstationTarget.LabelShort}" : "")
                 + $", but the pawn {now}"
-                + (mine == null ? " - we have given it no job yet" : $" - the last job we gave was {DescribeJob(mine)}"));
+                + (mine == null ? " - we have given it no job yet" : $" - the last job we gave was {DescribeJob(mine)}")
+                + (restWait == null ? "" : $"; the order resumes after the interruption by {interruptedBy}, waiting because {restWait}"));
+        }
+
+        // Q169: vanilla's own lying down - not a nap this mod issued, not a
+        // player order (Be Lazy's Go to Bed is forced and ends the order as a
+        // player order does).
+        internal static bool IsVanillaLayDown(Job job)
+        {
+            return job != null && job.def == JobDefOf.LayDown && !job.playerForced && !IsModIssued(job);
+        }
+
+        // Null when an order interrupted by vanilla rest may take the pawn back
+        // now; otherwise why it waits. Waits while the pawn is down, lying
+        // down, on a job a need pause also never cuts short (meal, drug, joy,
+        // emergency, fight or flight, self-preservation), in a gathering, has
+        // jobs queued (taking the order back would wipe them), has a need at
+        // its threshold (NeedMonitor's pause owns that), or is in its Sleep
+        // hour still able to fall asleep - vanilla would lay it down again at
+        // the next override check, and pulling it to the order then is the
+        // ping-pong Q169 rules out. Up on anything else, or idle, it resumes.
+        private string RestResumeBlocker(Pawn pawn, Job current)
+        {
+            if (!pawn.Spawned || pawn.Drafted || pawn.Downed || pawn.InMentalState)
+            {
+                return "the pawn cannot work now";
+            }
+            if (IsVanillaLayDown(current))
+            {
+                return "the pawn is lying down";
+            }
+            if (current != null && IsProtectedFromNeedInterrupt(current, pawn))
+            {
+                return $"the pawn is on {DescribeJob(current)}";
+            }
+            if (pawn.GetLord() != null)
+            {
+                return "the pawn is in a gathering, ritual or other group activity";
+            }
+            if (pawn.jobs?.jobQueue != null && pawn.jobs.jobQueue.Count > 0)
+            {
+                return "the pawn has jobs queued";
+            }
+            // The pause trigger (mood margin 0), not NeedsSatisfied: that adds
+            // ResumeMargin to mood, and a mood resting inside that margin
+            // never starts a pause, so it would hold this resume forever. A
+            // need at its trigger is paused by NeedMonitor, whose resume then
+            // owns the order.
+            if (NeedMonitor.CriticalNeedLabelFor(pawn) != null)
+            {
+                return "a need is at or below its threshold";
+            }
+            if (WouldSleepAgain(pawn))
+            {
+                return "it is the pawn's Sleep hour and it can still fall asleep";
+            }
+            return null;
+        }
+
+        // Mirrors JobGiver_GetRest.GetPriority's Sleep-hour case (priority 8)
+        // for a humanlike: timetable Sleep, the canSleepTick passed and
+        // RestUtility.CanFallAsleep (Rest under 0.75 by default, no recent
+        // disturbance). Verified in lib\Assembly-CSharp.dll 2026-12-08.
+        private static bool WouldSleepAgain(Pawn pawn)
+        {
+            return pawn.RaceProps.Humanlike && pawn.needs?.rest != null && pawn.mindState != null
+                && pawn.timetable?.CurrentAssignment == TimeAssignmentDefOf.Sleep
+                && Find.TickManager.TicksGame >= pawn.mindState.canSleepTick
+                && RestUtility.CanFallAsleep(pawn);
         }
 
         // ---- section 38: a bench order stays on its own bill ----
@@ -2265,7 +2660,16 @@ namespace DoNotBeLazy.Components
                 ? ""
                 : $" (and {info.suppressed} more job end{(info.suppressed == 1 ? "" : "s")} of this pawn's thrown away since the last such line)";
 
-            Logger.Message($"{pawn.LabelShort}: job end {condition} on {DescribeJob(endedJob)} was THROWN AWAY"
+            // 2026-12-08, wording only: the pawn's own idle job replaced by our
+            // assignment is not a lost job end, and "THROWN AWAY" read as one.
+            string idleName = endedJob?.def?.defName;
+            bool idleEnded = endedJob == null
+                || idleName == "Wait" || idleName == "Wait_Wander" || idleName == "GotoWander"
+                || idleName == "Wait_MaintainPosture" || idleName == "Wait_SafeTemperature";
+            string endText = idleEnded
+                ? $"the pawn's own idle job ({(endedJob == null ? "none" : DescribeJob(endedJob))}) ended {condition} because our assignment replaced it"
+                : $"job end {condition} on {DescribeJob(endedJob)} was THROWN AWAY";
+            Logger.Message($"{pawn.LabelShort}: {endText}"
                 + " - we were handing this pawn a job at the time"
                 + $"; {pawn.LabelShort} is still registered on the {order.WorkGiverDef.defName} order"
                 + (order.WorkstationTarget != null ? $" at {order.WorkstationTarget.LabelShort}" : "")
@@ -2572,9 +2976,36 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            if (HoldRetryForVanillaRest(pawn, order))
+            {
+                return;
+            }
+
             workstationRetryAt.Remove(pawn);
             Logger.Message($"{pawn.LabelShort}: asking {order.WorkstationTarget?.LabelShort} for work again ({order.WorkGiverDef.defName})");
             AssignNextTask(pawn, order);
+        }
+
+        // Q169, 2026-12-08: a retry that falls due while vanilla has the pawn
+        // lying down waits (its clock is kept and re-checked every pass) until
+        // the pawn is up, rather than pulling it out of bed. One line per
+        // LayDown job.
+        private readonly Dictionary<Pawn, int> retryRestLoggedJob = new Dictionary<Pawn, int>();
+
+        private bool HoldRetryForVanillaRest(Pawn pawn, SweepOrder order)
+        {
+            Job cur = pawn.jobs?.curJob;
+            if (!IsVanillaLayDown(cur))
+            {
+                return false;
+            }
+
+            if (!retryRestLoggedJob.TryGetValue(pawn, out int loggedId) || loggedId != cur.loadID)
+            {
+                retryRestLoggedJob[pawn] = cur.loadID;
+                Logger.Message($"{pawn.LabelShort}: the {order.WorkGiverDef.defName} order's retry is due but the pawn is lying down ({DescribeJob(cur)} from {DescribeJobSource(cur)}); the order is kept and the retry runs once the pawn is up");
+            }
+            return true;
         }
 
         // The area-order twin of TryWorkstationRetry. Polled for the same
@@ -2598,6 +3029,11 @@ namespace DoNotBeLazy.Components
             }
 
             if (Find.TickManager.TicksGame < dueAt || !activeSweeps.TryGetValue(pawn, out SweepOrder order))
+            {
+                return;
+            }
+
+            if (HoldRetryForVanillaRest(pawn, order))
             {
                 return;
             }
@@ -3174,6 +3610,8 @@ namespace DoNotBeLazy.Components
             areaRetries.Remove(pawn);
             ourJob.Remove(pawn);
             lastReportedForeignJob.Remove(pawn);
+            vanillaRestInterruption.Remove(pawn);
+            retryRestLoggedJob.Remove(pawn);
             awaitingCurrentJob.Remove(pawn);
             discardedEnds.Remove(pawn);
             retargets.Remove(pawn);
@@ -4363,6 +4801,7 @@ namespace DoNotBeLazy.Components
                 // TryForceRestIfStuck only acts on an idle pawn, so a
                 // LayDown in progress is never replaced.
                 // LOCKED (dnbl H3) - passed 5x in play 2026-10-05; do not change without the user's explicit order.
+                // H3 was changed 2026-12-06 by order 160.1a (the not-served fallback below the END LOCKED line now names the current job and giver, and lying down for rest from a vanilla job giver with only Mood held is a plain message): needs a re-test.
                 bool restHeld = !NeedMonitor.RestSatisfied(pawn);
                 bool joyHeld = !NeedMonitor.JoySatisfied(pawn);
                 bool resting = curJob != null && curJob.def == JobDefOf.LayDown;
@@ -4445,7 +4884,26 @@ namespace DoNotBeLazy.Components
                 // Section 33: Food no longer holds the pause and each need
                 // under its threshold is served in turn, so this is a need
                 // that was tried and could not be served - say which.
-                Logger.Warning($"{pawn.LabelShort}: {FoodStuckWarnTicks} ticks after a Food pause began Food is satisfied, but {held} is still at or below its threshold and has not been served ({NeedMonitor.LevelsText(pawn)})");
+                // Order 160.1a, 2026-12-06: name what the pawn is doing and who gave it.
+                string nowDoing = curJob == null ? "no job" : $"{DescribeJob(curJob)} from {DescribeJobSource(curJob)}";
+
+                // Lying down for rest on a vanilla job giver (JobGiver_GetRest
+                // gives LayDown) while only Mood is held: nothing failed, vanilla
+                // is resting the pawn and Mood is not something sleep raises.
+                // A plain line, not a warning.
+                // A chemical craving is also in "held" and a nap does not serve
+                // it, so a craving keeps the warning.
+                bool onlyMoodHeld = !restHeld && !joyHeld && !NeedMonitor.MoodSatisfied(pawn)
+                    && NeedMonitor.LowCraving(pawn) == null;
+                bool vanillaLayDown = curJob != null && curJob.def == JobDefOf.LayDown
+                    && curJob.jobGiver != null && curJob.jobGiver.GetType().Assembly == typeof(Pawn).Assembly;
+                if (onlyMoodHeld && vanillaLayDown)
+                {
+                    Logger.Message($"{pawn.LabelShort}: {FoodStuckWarnTicks} ticks after a Food pause began Food is satisfied and only Mood is still at or below its threshold ({held}); the pawn is lying down for rest given by vanilla (now on: {nowDoing}), which does not raise Mood, so the pause waits ({NeedMonitor.LevelsText(pawn)})");
+                    return;
+                }
+
+                Logger.Warning($"{pawn.LabelShort}: {FoodStuckWarnTicks} ticks after a Food pause began Food is satisfied, but {held} is still at or below its threshold and has not been served; now on: {nowDoing} ({NeedMonitor.LevelsText(pawn)})");
                 ScreenNote(pawn, $"{pawn.LabelShort}: paused a long time - Food is fine, not yet served: {held}");
             }
             else
@@ -6774,6 +7232,23 @@ namespace DoNotBeLazy.Components
                     SetReturnMark(pawn, automaticResponse, "the attacker is still adjacent and a threat after the response succeeded");
                     return;
                 }
+                // Q169, 2026-12-08: a vanilla job ended (a meal, a haul in
+                // the night) and EndCurrentJob's TryFindAndStartJob has
+                // already laid the pawn down for vanilla's own sleep. Do not
+                // pull it out of bed: the order is kept and
+                // TryReportForeignJob hands it back once the pawn is up.
+                // Scanner orders: no mark - TryReportForeignJob never reads it
+                // for them; TryScannerWatchdog's return mark brings the pawn back.
+                Job nowOnAfter = pawn.jobs?.curJob;
+                if (IsVanillaLayDown(nowOnAfter))
+                {
+                    LogNonSweepJobEnded(pawn, endedJob, condition);
+                    if (!vanillaRestInterruption.ContainsKey(pawn) && !ScannerCompat.IsScannerWork(order.WorkGiverDef))
+                    {
+                        vanillaRestInterruption[pawn] = $"{DescribeJob(nowOnAfter)} from {DescribeJobSource(nowOnAfter)}";
+                    }
+                    return;
+                }
                 // queue is empty and the job succeeded - falls through to
                 // the same Succeeded handling below as a sweep-own job
                 // would get, exactly as before this fix existed.
@@ -7036,8 +7511,10 @@ namespace DoNotBeLazy.Components
 
         // Charge one recoverable failure to whatever target this pawn was
         // last sent to, and retire the target once it has cost the sweep
-        // MaxTargetFailures. Added 2026-09-07 - see SweepOrder.TargetFailures
-        // for the forty-times blueprint that made it necessary.
+        // MaxTargetFailures. Added 2026-09-07 - see SweepOrder.PawnTargetFailures
+        // for the forty-times blueprint that made it necessary. Per pawn
+        // since order 163.1a: logged once when a pawn reaches the cap, and
+        // once more if that retires the target for the whole order.
         //
         // Logged only on the retirement, never per failure: the per-target
         // line is exactly the shape the standing rule forbids, and the
@@ -7052,21 +7529,131 @@ namespace DoNotBeLazy.Components
 
             lastAssignedTarget.Remove(pawn);
 
-            order.TargetFailures.TryGetValue(target, out int failures);
-            failures++;
-            order.TargetFailures[target] = failures;
+            if (!order.PawnTargetFailures.TryGetValue(pawn, out var byTarget))
+            {
+                byTarget = new Dictionary<LocalTargetInfo, SweepOrder.TargetFailureInfo>();
+                order.PawnTargetFailures[pawn] = byTarget;
+            }
 
-            if (failures != MaxTargetFailures)
+            if (!byTarget.TryGetValue(target, out SweepOrder.TargetFailureInfo info))
+            {
+                info = new SweepOrder.TargetFailureInfo();
+                byTarget[target] = info;
+            }
+
+            // order 163.1a: one failure per pawn per target per tick
+            int nowTick = Find.TickManager.TicksGame;
+            if (info.LastTick == nowTick)
             {
                 return;
             }
 
-            // Drop it from the pool now as well. AddNewTargets keeps it out
-            // from here on, but a copy may already be sitting in the pool -
-            // requeued as a preparatory job, or re-added by a rescan that
-            // ran before the count reached the cap.
-            order.SharedPool.Remove(target);
-            Logger.Message($"dropping {target} from the {order.WorkGiverDef.defName} pool - failed {failures} times ({condition})");
+            info.LastTick = nowTick;
+            info.Count++;
+
+            if (info.Count != MaxTargetFailures)
+            {
+                return;
+            }
+
+            Logger.Message($"{pawn.LabelShort}: {target} failed {info.Count} times for this pawn ({condition}) - no longer offered to it on the {order.WorkGiverDef.defName} order");
+
+            // Dropped for the whole order only when every pawn on it has
+            // failed it that often; otherwise it stays for the others. A
+            // copy may already be sitting in the pool or be re-added by a
+            // rescan, which is why the pool check below also looks.
+            if (IsRetired(order, target))
+            {
+                order.SharedPool.Remove(target);
+            }
+        }
+
+        // Order 163.1a. True once this pawn has failed this target
+        // MaxTargetFailures times on this order.
+        private static bool IsRetiredFor(SweepOrder order, Pawn pawn, LocalTargetInfo target)
+        {
+            return order.PawnTargetFailures.TryGetValue(pawn, out var byTarget)
+                && byTarget.TryGetValue(target, out SweepOrder.TargetFailureInfo info)
+                && info.Count >= MaxTargetFailures;
+        }
+
+        // Order 163.1a. A target is retired for the whole order once every
+        // pawn currently on the order has failed it MaxTargetFailures times
+        // (so a target nobody can do cannot be retried forever). Sticky: once
+        // dropped it stays dropped, and is logged once.
+        private bool IsRetired(SweepOrder order, LocalTargetInfo target)
+        {
+            if (order.Dropped.Contains(target))
+            {
+                return true;
+            }
+
+            // Nobody has failed anything yet: skip the walk over every
+            // active pawn. This runs per pooled target and per rescan find.
+            if (order.PawnTargetFailures.Count == 0)
+            {
+                return false;
+            }
+
+            bool any = false;
+            foreach (KeyValuePair<Pawn, SweepOrder> entry in activeSweeps)
+            {
+                if (!ReferenceEquals(entry.Value, order))
+                {
+                    continue;
+                }
+
+                any = true;
+                if (!IsRetiredFor(order, entry.Key, target))
+                {
+                    return false;
+                }
+            }
+
+            if (!any)
+            {
+                return false;
+            }
+
+            order.Dropped.Add(target);
+            order.DroppedTargets.Add(target);
+            Logger.Message($"dropping {target} from the {order.WorkGiverDef.defName} pool - every pawn on the order failed it {MaxTargetFailures} times");
+            return true;
+        }
+
+        // Order 163.1a. The tail added to a "nothing left" ending when
+        // targets were dropped after repeated failures: those dropped for the
+        // whole order plus those this pawn alone failed out of and that are
+        // still in the pool (one a teammate has since finished was not
+        // dropped, so it is not named).
+        private static string DroppedAfterFailuresNote(SweepOrder order, Pawn pawn)
+        {
+            var all = new List<LocalTargetInfo>(order.DroppedTargets);
+            if (order.PawnTargetFailures.TryGetValue(pawn, out var byTarget))
+            {
+                foreach (KeyValuePair<LocalTargetInfo, SweepOrder.TargetFailureInfo> entry in byTarget)
+                {
+                    if (entry.Value.Count >= MaxTargetFailures && !all.Contains(entry.Key)
+                        && order.SharedPool.Contains(entry.Key))
+                    {
+                        all.Add(entry.Key);
+                    }
+                }
+            }
+
+            if (all.Count == 0)
+            {
+                return "";
+            }
+
+            const int shown = 3;
+            string list = string.Join(", ", all.Take(shown).Select(t => t.ToString()));
+            if (all.Count > shown)
+            {
+                list += $" and {all.Count - shown} more";
+            }
+
+            return $" - {all.Count} target{(all.Count == 1 ? "" : "s")} dropped after repeated failures: {list}";
         }
 
         // Poll a paused pawn and put it back on its order once the need it
@@ -7514,6 +8101,16 @@ namespace DoNotBeLazy.Components
                     continue;
                 }
 
+                // Order 163.1a: this pawn has failed this target enough; it
+                // stays in the pool for pawns that have not.
+                if (IsRetiredFor(order, pawn, target))
+                {
+                    refusalCounts.TryGetValue("failed repeatedly by this pawn", out int seenFailed);
+                    refusalCounts["failed repeatedly by this pawn"] = seenFailed + 1;
+                    refused.Add(target);
+                    continue;
+                }
+
                 string refusal = TargetRefusalReason(pawn, target, scanner, firefighting);
                 if (refusal != null)
                 {
@@ -7795,12 +8392,16 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
-            // Pool's empty even after a rescan - this pawn is done, and this
-            // is the real ending. Said nothing at all until now, so a sweep
+            // Pool's empty even after a rescan - or holds only targets this
+            // pawn cannot take for a reason that does not clear on its own
+            // (forbidden, unreachable, or, since order 163.1a, failed by this
+            // pawn MaxTargetFailures times; those stay for teammates). This
+            // pawn is done, and this is the real ending. Said nothing at all until now, so a sweep
             // ending looked exactly like a pawn wandering off for no reason;
             // seven pawns in the 08-22 log ended here with a bare
             // "job ended Succeeded" as their last line.
-            RemoveSweep(pawn, $"nothing left within {order.ScanRadius} of {order.ScanCenter}");
+            // Order 163.1a: say so when targets were dropped after failures.
+            RemoveSweep(pawn, $"nothing left within {order.ScanRadius} of {order.ScanCenter}" + DroppedAfterFailuresNote(order, pawn));
         }
 
         // Change A. Sends a passed-over pawn to storage with the cargo DNBL
@@ -8291,13 +8892,8 @@ namespace DoNotBeLazy.Components
         // the pool the moment it was handed out. It isn't now - a rescan
         // finds everything still sitting there and would double it every
         // time. Only take what we don't already have.
-        private static bool IsRetired(SweepOrder order, LocalTargetInfo target)
-        {
-            return order.TargetFailures.TryGetValue(target, out int failures)
-                && failures >= MaxTargetFailures;
-        }
-
-        private static void AddNewTargets(SweepOrder order, List<LocalTargetInfo> found)
+        // (IsRetired is above, next to NoteTargetFailure - order 163.1a.)
+        private void AddNewTargets(SweepOrder order, List<LocalTargetInfo> found)
         {
             if (found == null || found.Count == 0)
             {

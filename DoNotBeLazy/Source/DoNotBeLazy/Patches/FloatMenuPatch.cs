@@ -1260,6 +1260,68 @@ namespace DoNotBeLazy.Patches
             return def.workType != null && SupportedWorkTypeDefNames.Contains(def.workType.defName);
         }
 
+        // 2026-12-06, order 159.3a (architecture section 62). Vanilla's own menu
+        // pass runs inside ChoicesAtFor with FloatMenuMakerMap.makingFor set
+        // to the pawn, and several WorkGivers write their JobFailReason only
+        // then (WorkGiver_ConstructDeliverResources writes "missing
+        // materials" only when makingFor == pawn). Our postfix runs after
+        // ChoicesAtFor has put makingFor back to null, so every such refusal
+        // looked silent.
+        //
+        // The yes/no answer still comes from the plain probe (makingFor
+        // unset), because that is how the sweep itself asks (TaskScanner,
+        // SweepManager JobOnThing). With makingFor set, vanilla answers a
+        // different question: ResourceDeliverJobFor carries on past a missing
+        // material and can find a job for a later one that the plain path
+        // never reaches, WorkGiver_DoBill ignores its ingredient-search
+        // cooldown, and NormalMaxDanger becomes Deadly. Offering the option
+        // on that answer would start a sweep that finds nothing. So
+        // makingFor is set only for a second probe, run only when the plain
+        // one refused without any reason, to collect vanilla's reason. If
+        // that second probe says yes, the pair is remembered for the silent
+        // refusal line. The previous makingFor is put back in finally.
+        private static bool ProbeHasJobOnThing(WorkGiver_Scanner scanner, Pawn pawn, Thing thing)
+        {
+            if (scanner.HasJobOnThing(pawn, thing, true))
+            {
+                return true;
+            }
+
+            if (JobFailReason.HaveReason || JobFailReason.Silent)
+            {
+                return false;
+            }
+
+            Pawn previous = FloatMenuMakerMap.makingFor;
+            FloatMenuMakerMap.makingFor = pawn;
+            try
+            {
+                if (scanner.HasJobOnThing(pawn, thing, true))
+                {
+                    // a job here would carry no reason; drop anything the
+                    // yes path left behind
+                    JobFailReason.Clear();
+                    menuOnlyAccepts.Add(PairKey(thing, pawn));
+                }
+            }
+            finally
+            {
+                FloatMenuMakerMap.makingFor = previous;
+            }
+
+            return false;
+        }
+
+        // Thing/pawn pairs the plain probe refused but the makingFor probe
+        // accepted. Cleared at the start of each FindTargetWithJob. Main
+        // thread only.
+        private static readonly HashSet<long> menuOnlyAccepts = new HashSet<long>();
+
+        private static long PairKey(Thing thing, Pawn pawn)
+        {
+            return ((long)thing.thingIDNumber << 32) | (uint)pawn.thingIDNumber;
+        }
+
         // Q54: set by FindTargetWithJob when a scoped target was refused with
         // no JobFailReason; the menu builder logs it. Main thread only.
         private static string silentRefusalNote;
@@ -1281,7 +1343,10 @@ namespace DoNotBeLazy.Patches
                 else if (thing is Frame fr)
                 {
                     sb.Append(" needs ").Append(CostText(fr.TotalMaterialCost()));
+                    sb.Append("; frame IsCompleted=").Append(fr.IsCompleted());
                 }
+
+                sb.Append("; reservations on target: ").Append(DescribeReservations(thing));
 
                 sb.Append("; refused by ").Append(refusedBy.Count).Append(" pawn(s)");
                 int shown = 0;
@@ -1297,7 +1362,29 @@ namespace DoNotBeLazy.Patches
                         .Append(" forbidden=").Append(thing.IsForbidden(p))
                         .Append(" canReach=").Append(p.CanReach(thing, PathEndMode.Touch, Danger.Deadly))
                         .Append(" canReserve=").Append(p.CanReserve(thing));
+
+                    if (thing is Blueprint || thing is Frame)
+                    {
+                        Thing blocker = GenConstruct.FirstBlockingThing(thing, p);
+                        sb.Append(" blockingThing=").Append(blocker == null ? "none" : blocker.LabelShort + " " + blocker.GetType().Name + " at " + blocker.Position);
+
+                        if (p.Spawned)
+                        {
+                            sb.Append(" onlyHaulReservations=").Append(p.Map.reservationManager.OnlyReservationsForJobDef(thing, JobDefOf.HaulToContainer));
+                        }
+
+                        sb.Append(" ideoMembersCanBuild=").Append(p.Ideo == null ? "no ideo" : p.Ideo.MembersCanBuild(thing).ToString());
+                    }
+
+                    // ProbeHasJobOnThing: the plain probe refused; with
+                    // makingFor set, vanilla's menu path either accepted
+                    // (the plain path would find nothing to do) or refused
+                    // too. Neither wrote a JobFailReason, or this refusal
+                    // would have been greyed rather than logged here.
+                    sb.Append(" menuPathAccepts=").Append(menuOnlyAccepts.Contains(PairKey(thing, p)));
                 }
+
+                sb.Append("; jobFailReason=none for every pawn listed");
 
                 return sb.ToString();
             }
@@ -1305,6 +1392,28 @@ namespace DoNotBeLazy.Patches
             {
                 return "vanilla refused silently (detail failed: " + ex.GetType().Name + ")";
             }
+        }
+
+        // Who holds a reservation on the target and with which job def.
+        // Read-only walk of the map's reservation list; once per refusal
+        // per click, never per tick.
+        private static string DescribeReservations(Thing thing)
+        {
+            if (thing.Map == null)
+            {
+                return "no map";
+            }
+
+            var parts = new List<string>();
+            foreach (ReservationManager.Reservation r in thing.Map.reservationManager.ReservationsReadOnly)
+            {
+                if (r.Target == thing)
+                {
+                    parts.Add((r.Claimant == null ? "null" : r.Claimant.LabelShort) + " (" + (r.Job == null ? "no job" : r.Job.def.defName) + ")");
+                }
+            }
+
+            return parts.Count == 0 ? "none" : string.Join(", ", parts.ToArray());
         }
 
         private static string CostText(List<ThingDefCountClass> cost)
@@ -1320,7 +1429,7 @@ namespace DoNotBeLazy.Patches
                 parts.Add(c.count + " " + c.thingDef.defName);
             }
 
-            return string.Join(", ", parts.ToArray()) + " (availability not checked)";
+            return string.Join(", ", parts.ToArray());
         }
 
         // vanilla only shows the base option when some selected pawn can
@@ -1348,6 +1457,7 @@ namespace DoNotBeLazy.Patches
             failReason = null;
             failThing = null;
             silentRefusalNote = null;
+            menuOnlyAccepts.Clear();
 
             if (def.scanCells)
             {
@@ -1409,7 +1519,7 @@ namespace DoNotBeLazy.Patches
                             // which is vanilla's minus the home-area gate
                             bool hasJob = firefighting
                                 ? FireCompat.HasFireJob(pawn, thing, true)
-                                : scanner.HasJobOnThing(pawn, thing, true);
+                                : ProbeHasJobOnThing(scanner, pawn, thing);
 
                             if (hasJob)
                             {
@@ -1776,7 +1886,7 @@ namespace DoNotBeLazy.Patches
                 try
                 {
                     JobFailReason.Clear();
-                    if (scanner.HasJobOnThing(pawn, billGiver, true))
+                    if (ProbeHasJobOnThing(scanner, pawn, billGiver))
                     {
                         return billGiver;
                     }

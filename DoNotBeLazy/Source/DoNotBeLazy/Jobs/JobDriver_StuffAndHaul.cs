@@ -75,6 +75,36 @@ namespace DoNotBeLazy.Jobs
         private LocalTargetInfo fixedTarget;
         private bool vehicleReachChecked;
 
+        // 2026-12-07, order "I want all such orders fixed, not just Lady's.
+        // DNBL orders should carry over." Which toil list this job was built
+        // with: 1 = deliver-what-is-in-the-pack (cargoOnly), 0 = a trip that
+        // walks to and picks up targetA first, -1 = not known (a save made
+        // before this build). Saved with the job. RimWorld rebuilds the toil
+        // list on load (JobDriver.ExposeData calls SetupToils at
+        // PostLoadInit, verified in lib\Assembly-CSharp.dll) and resumes at
+        // the saved curToilIndex, so the list MUST come out the same shape.
+        // It did not: IsCargoDeliveryJob reads "targetA is in the pack", and
+        // mid-delivery targetA is in the hands. All seven leftover-cargo
+        // deliveries saved at toil 4 (carry to cell) were rebuilt as the
+        // pick-up list, resumed at its toil 4 and 5 (walk to targetA, which
+        // is not spawned) and ended Incompletable one tick after the 18:47
+        // load of 2026-12-07.
+        private int cargoOnlyLayout = -1;
+
+        // 2026-12-07 review: `carried` and `toStorage` are saved with the job
+        // (by reference; the stacks are deep-saved in the pawn's pack or
+        // hands). Rebuilding `carried` from CompDnblCargo after a load would
+        // also claim kept cargo of an earlier interrupted trip that this trip
+        // never picked up, and a fixed-destination trip would then try to put
+        // it into its container. Only used across ExposeData/MakeNewToils.
+        private List<Thing> savedCarried;
+        private HashSet<Thing> savedToStorage;
+
+        // True only while base.ExposeData rebuilds the toils at PostLoadInit,
+        // so a job started by other code during PostLoadInit is not read as
+        // a restored one.
+        private bool rebuildingAfterLoad;
+
         // Stacks of this trip the vehicle will not take (no longer wanted,
         // or the vehicle cannot be reached). Still in `carried`; `deliver`
         // takes them to storage instead of carrying them on (review item 4).
@@ -431,6 +461,78 @@ namespace DoNotBeLazy.Jobs
                 && pawn?.inventory != null && pawn.inventory.innerContainer.Contains(held);
         }
 
+        // True while this pawn's running stuffing job will deliver DNBL cargo:
+        // a deliver-what-is-in-the-pack job on any of its toils (targetA moves
+        // to the hands mid-delivery, so IsCargoDeliveryJob alone reads false
+        // then), or a trip still holding stacks in `carried` (its deliver
+        // loop drains them all; after a load `carried` is rebuilt).
+        internal static bool IsCargoDeliveryRunning(Pawn pawn)
+        {
+            return pawn?.jobs?.curDriver is JobDriver_StuffAndHaul d && !d.ended
+                && (d.cargoOnlyLayout == 1 || d.carried.Count > 0 || IsCargoDeliveryJob(pawn, d.job));
+        }
+
+        // A save made before cargoOnlyLayout existed: rebuild the same shape
+        // from the job itself. A deliver-what-is-in-the-pack job is storage
+        // mode, never gets a target queue (only GatherStorageCandidatesToil
+        // sets one; the save writes it as IsNull="True"), and its targetA is
+        // always held by the pawn - in the pack, or in the hands on the way
+        // to storage. A pick-up trip without a queue has not reached the
+        // gather toil yet, so its targetA is still on the map.
+        private static bool LooksLikeSavedCargoDelivery(Pawn pawn, Job job)
+        {
+            Thing held = job?.targetA.Thing;
+            return job != null && job.haulMode == HaulMode.ToCellStorage && job.targetQueueA == null && held != null
+                && ((pawn?.inventory != null && pawn.inventory.innerContainer.Contains(held))
+                    || (pawn?.carryTracker != null && pawn.carryTracker.innerContainer.Contains(held)));
+        }
+
+        public override void ExposeData()
+        {
+            // Read in LoadingVars and ResolvingCrossRefs, so both are set
+            // before base.ExposeData's PostLoadInit pass calls SetupToils.
+            // JobDriver.ExposeData (verified in lib\Assembly-CSharp.dll) calls
+            // SetupToils -> MakeNewToils in its PostLoadInit pass; references
+            // are resolved in the earlier ResolvingCrossRefs pass. A save
+            // without these nodes leaves -1 / Invalid / null (no throw).
+            Scribe_Values.Look(ref cargoOnlyLayout, "dnblCargoOnly", -1);
+            Scribe_TargetInfo.Look(ref fixedTarget, "dnblFixedTarget");
+
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                savedCarried = carried.Count > 0 ? new List<Thing>(carried) : null;
+                savedToStorage = toStorage.Count > 0 ? new HashSet<Thing>(toStorage) : null;
+            }
+            if (Scribe.mode != LoadSaveMode.Saving || savedCarried != null)
+            {
+                Scribe_Collections.Look(ref savedCarried, "dnblCarried", LookMode.Reference);
+            }
+            if (Scribe.mode != LoadSaveMode.Saving || savedToStorage != null)
+            {
+                Scribe_Collections.Look(ref savedToStorage, "dnblToStorage", LookMode.Reference);
+            }
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                savedCarried = null;
+                savedToStorage = null;
+            }
+
+            rebuildingAfterLoad = Scribe.mode == LoadSaveMode.PostLoadInit;
+            try
+            {
+                base.ExposeData();
+            }
+            finally
+            {
+                rebuildingAfterLoad = false;
+                if (Scribe.mode == LoadSaveMode.PostLoadInit)
+                {
+                    savedCarried = null;
+                    savedToStorage = null;
+                }
+            }
+        }
+
         public override bool TryMakePreToilReservations(bool errorOnFailed)
         {
             // targetA is in the pawn's own inventory - nothing to reserve.
@@ -474,10 +576,39 @@ namespace DoNotBeLazy.Jobs
         protected override IEnumerable<Toil> MakeNewToils()
         {
             bool fixedDestination = job.haulMode == HaulMode.ToContainer;
-            bool cargoOnly = IsCargoDeliveryJob(pawn, job);
-            fixedTarget = job.targetB;
+
+            // A game load rebuilds the toils (PostLoadInit) - see
+            // cargoOnlyLayout. The saved shape wins; an older save is read
+            // from the job. A fresh start decides as before.
+            bool restoring = rebuildingAfterLoad;
+            bool savedByThisBuild = restoring && cargoOnlyLayout >= 0;
+            bool cargoOnly;
+            string layoutFrom;
+            if (restoring && cargoOnlyLayout >= 0)
+            {
+                cargoOnly = cargoOnlyLayout == 1;
+                layoutFrom = "saved with the job";
+            }
+            else if (restoring)
+            {
+                cargoOnly = LooksLikeSavedCargoDelivery(pawn, job);
+                layoutFrom = "read from the job (save made before this build)";
+            }
+            else
+            {
+                cargoOnly = IsCargoDeliveryJob(pawn, job);
+                layoutFrom = null;
+            }
+            cargoOnlyLayout = cargoOnly ? 1 : 0;
+
+            // The vehicle (fixed destination) is kept across a load: job.targetB
+            // is rewritten to a storage cell while a stack goes to storage.
+            if (!restoring || !fixedTarget.IsValid)
+            {
+                fixedTarget = job.targetB;
+            }
             vehicleCargo = fixedDestination && VehicleCompat.IsCargoLoadingWork(job.workGiverDef)
-                && VehicleCompat.IsVehicle(job.targetB.Thing);
+                && VehicleCompat.IsVehicle(fixedTarget.Thing);
 
             // Stuck-cargo fix, dnbl-architecture.md section 19 (the
             // proposed fix recorded under section 18, "Open, not fixed
@@ -500,25 +631,82 @@ namespace DoNotBeLazy.Jobs
             // rest of a session because nothing ever did this.
             AddFinishAction(ReleaseAnyStuckCargo);
 
-            if (cargoOnly)
+            // A deliver-from-pack job always holds cargo when saved, so no
+            // saved list there means a save from before the list was saved.
+            if (savedByThisBuild && (savedCarried != null || !cargoOnly))
+            {
+                // Saved with the job: exactly this trip's stacks, kept only
+                // while still in the pack or the hands. No ItemLedger.Ensure
+                // during a load (see below).
+                if (savedCarried != null)
+                {
+                    foreach (Thing held in savedCarried)
+                    {
+                        if (held != null && !held.Destroyed && !carried.Contains(held)
+                            && (pawn.inventory.innerContainer.Contains(held)
+                                || (pawn.carryTracker != null && pawn.carryTracker.innerContainer.Contains(held))))
+                        {
+                            carried.Add(held);
+                        }
+                    }
+                }
+                if (savedToStorage != null)
+                {
+                    foreach (Thing t in savedToStorage)
+                    {
+                        if (t != null && carried.Contains(t))
+                        {
+                            toStorage.Add(t);
+                        }
+                    }
+                }
+
+                // One line per job per load.
+                Logger.Message($"{pawn.LabelShort}: stuffing job rebuilt after game load as a {(cargoOnly ? "deliver-from-pack" : (fixedDestination ? "fixed-destination" : "storage"))} trip ({layoutFrom}), resuming at toil {CurToilIndex}, {carried.Count} DNBL cargo stack(s) to deliver");
+            }
+            else if (cargoOnly || restoring)
             {
                 // Everything DNBL registered as cargo and still in the
                 // inventory; the pawn's own medicine, food, drugs and gear
-                // are never in this set.
+                // are never in this set. For a save made before `carried`
+                // was saved it is rebuilt the same way for every trip, and
+                // also takes the stack in the hands, so the trip delivers
+                // what it had picked up instead of ending with it still in
+                // the pack (on such a save it can also take kept cargo of an
+                // earlier trip). CompDnblCargo's set is resolved by now
+                // (ResolvingCrossRefs runs for every object before any
+                // PostLoadInit).
                 CompDnblCargo cargoComp = CargoComp;
                 if (cargoComp != null)
                 {
                     foreach (Thing held in cargoComp.Carrying())
                     {
-                        if (pawn.inventory.innerContainer.Contains(held) && !carried.Contains(held))
+                        bool inPack = pawn.inventory.innerContainer.Contains(held);
+                        bool inHands = restoring && pawn.carryTracker != null && pawn.carryTracker.innerContainer.Contains(held);
+                        if ((inPack || inHands) && !carried.Contains(held))
                         {
-                            ItemLedger.Ensure(pawn, held);
+                            // Not during a load: ItemLedger restores its saved
+                            // entries in FinalizeInit, after this, and skips any
+                            // item already known - Ensure here would replace
+                            // the saved ITEM id with a new one. moveToCarry
+                            // calls Ensure again once the game runs.
+                            if (!restoring)
+                            {
+                                ItemLedger.Ensure(pawn, held);
+                            }
                             carried.Add(held);
                         }
                     }
                 }
+
+                if (restoring)
+                {
+                    // One line per job per load.
+                    Logger.Message($"{pawn.LabelShort}: stuffing job rebuilt after game load as a {(cargoOnly ? "deliver-from-pack" : (fixedDestination ? "fixed-destination" : "storage"))} trip ({layoutFrom}), resuming at toil {CurToilIndex}, {carried.Count} DNBL cargo stack(s) to deliver");
+                }
             }
-            else
+
+            if (!cargoOnly)
             {
                 yield return Toils_Goto.GotoThing(TargetIndex.A, PathEndMode.ClosestTouch)
                     .FailOnDespawnedNullOrForbidden(TargetIndex.A);
@@ -1409,7 +1597,7 @@ namespace DoNotBeLazy.Jobs
             // same order for 30 seconds.
             bool failed = condition == JobCondition.Incompletable || condition == JobCondition.Errored;
             if (failed && !zeroProgressRecorded && destinationsUsed == 0 && primaryTarget != null
-                && !IsCargoDeliveryJob(pawn, job))
+                && cargoOnlyLayout != 1)
             {
                 RecordZeroProgress(pawn, primaryTarget, ExternalEndingSuppressionTicks);
                 zeroProgressRecorded = true;

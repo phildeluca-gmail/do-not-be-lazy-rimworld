@@ -125,7 +125,7 @@ namespace DoNotBeLazy.Components
             }
 
             Job cur = pawn.jobs?.curJob;
-            if (cur != null && cur.def == DnblJobDefOf.StuffAndHaul && JobDriver_StuffAndHaul.IsCargoDeliveryJob(pawn, cur))
+            if (cur != null && cur.def == DnblJobDefOf.StuffAndHaul && JobDriver_StuffAndHaul.IsCargoDeliveryRunning(pawn))
             {
                 return; // the delivery is under way
             }
