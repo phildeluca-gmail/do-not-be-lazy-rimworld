@@ -351,6 +351,16 @@ namespace DoNotBeLazy.Components
             }
 
             string sleepWhy = RestRefusal(pawn);
+            // 2026-12-10 (A66.1): Rest at 75% or more cannot fall asleep
+            // (RestUtility.CanFallAsleep), so the sleep fallback is skipped
+            // rather than lying the pawn down awake. The skip is reported
+            // through Decline: one line per distinct reason, while it lasts.
+            if (sleepWhy == null && pawn.needs.rest != null && pawn.needs.rest.CurLevelPercentage >= 0.75f)
+            {
+                // Constant text: Decline keys its once-per-reason throttle on it (Rest % is in the levels).
+                sleepWhy = "Rest is 75% or more, so the pawn cannot fall asleep; sleep fallback skipped";
+            }
+
             Job sleepJob = null;
             if (sleepWhy == null)
             {

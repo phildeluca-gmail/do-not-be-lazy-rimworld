@@ -4774,6 +4774,15 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            // Q63, ordered 2026-12-10 ("hold the Food/Mood WARN while the pawn
+            // is in a vanilla eat/sleep/recreation job"): Food still low and
+            // the pawn asleep or at recreation - hold the warning, checked
+            // again on the next poll, so it is delayed, not lost.
+            if (!NeedMonitor.FoodSatisfied(pawn) && IsVanillaNeedJob(curJob))
+            {
+                return;
+            }
+
             // Q36, 2026-11-15, by order: wait before warning right after a meal;
             // the next need (Rest) has had no time to be served yet. Checked
             // again on the next poll, so the warning is delayed, not lost.
@@ -4900,6 +4909,19 @@ namespace DoNotBeLazy.Components
                 if (onlyMoodHeld && vanillaLayDown)
                 {
                     Logger.Message($"{pawn.LabelShort}: {FoodStuckWarnTicks} ticks after a Food pause began Food is satisfied and only Mood is still at or below its threshold ({held}); the pawn is lying down for rest given by vanilla (now on: {nowDoing}), which does not raise Mood, so the pause waits ({NeedMonitor.LevelsText(pawn)})");
+                    return;
+                }
+
+                // Q63, ordered 2026-12-10: Food is fine and Rest, Recreation or
+                // Mood is still held, but the pawn is eating, sleeping or at
+                // recreation - hold the warning rather than write it. The
+                // once-per-pause flag is cleared so the next poll checks again
+                // and the warning still fires if the need stays unserved after
+                // the job ends.
+                if (IsVanillaNeedJob(curJob))
+                {
+                    paused.foodStuckWarned = false;
+                    pausedForNeed[pawn] = paused;
                     return;
                 }
 
@@ -5678,6 +5700,14 @@ namespace DoNotBeLazy.Components
             return true;
         }
 
+        // Q63 (2026-12-10): a meal (Ingest of a non-drug), lying down, or any
+        // job with JobDef.joyKind set (every vanilla recreation job).
+        private static bool IsVanillaNeedJob(Job job)
+        {
+            return job?.def != null
+                && ((job.def == JobDefOf.Ingest && !(job.targetA.Thing?.def?.IsDrug ?? false)) || job.def == JobDefOf.LayDown || job.def.joyKind != null);
+        }
+
         private static bool IsNeedOrEmergencyJob(Job job)
         {
             return job?.def != null
@@ -5704,6 +5734,17 @@ namespace DoNotBeLazy.Components
             bool restLow = !NeedMonitor.RestSatisfied(pawn);
             Job curJob = pawn.jobs?.curJob;
             bool onOwnNeedJob = curJob != null && paused.hasNeedJob && IsOwnNeedJob(paused, curJob);
+            // 2026-12-10 (Q63, answered yes): a vanilla job that serves the low
+            // need holds the warning - a meal for Food, lying down for Rest.
+            // Only Food and Rest start this clock (Recreation and Mood do not),
+            // so a joy job needs no case here. The Food/Mood WARN itself is
+            // WarnIfFoodStuck, held there for eat, sleep and recreation jobs.
+            if (curJob?.def != null)
+            {
+                if (foodLow && curJob.def == JobDefOf.Ingest && !(curJob.targetA.Thing?.def?.IsDrug ?? false)) foodLow = false;
+                if (restLow && curJob.def == JobDefOf.LayDown) restLow = false;
+            }
+
             if ((!foodLow && !restLow) || onOwnNeedJob)
             {
                 if (paused.unservedSinceTick != 0)
