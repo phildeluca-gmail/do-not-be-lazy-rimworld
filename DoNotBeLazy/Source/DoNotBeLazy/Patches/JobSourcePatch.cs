@@ -26,10 +26,16 @@ namespace DoNotBeLazy.Patches
     [HarmonyPatch(typeof(Pawn_JobTracker), "StartJob")]
     public static class JobSourcePatch
     {
-        // No throttle on purpose. A pawn cycling the same wait job every few
-        // ticks is exactly the report ("started 10 jobs in 10 ticks"), and
-        // deduping would hide the thing being looked for. The setting is off
-        // by default; that's the volume control.
+        // Throttled per idle spell (A184.1, 2026-12-11): Wait_MaintainPosture
+        // fired 3,713 lines in 27 minutes. A pawn logs each idle job def once
+        // when the spell starts; repeats stay quiet until the pawn is given a
+        // job that is not idle-shaped, which ends the spell. Keyed by pawn id.
+        // Main thread only (StartJob never runs elsewhere). Sets are cleared,
+        // not removed, so a spell ending allocates nothing. Thing ids are per
+        // save, so the whole table is dropped when the Game object changes.
+        private static readonly Dictionary<int, HashSet<string>> loggedThisSpell = new Dictionary<int, HashSet<string>>();
+        private static Game loggedForGame;
+
         private static readonly HashSet<string> IdleJobDefNames = new HashSet<string>
         {
             "Wait",
@@ -44,7 +50,16 @@ namespace DoNotBeLazy.Patches
 
         public static void Postfix(Pawn ___pawn, Job newJob, ThinkNode jobGiver, ThinkTreeDef thinkTree)
         {
-            if (!Logger.JobDiagnostics || newJob?.def == null || ___pawn == null)
+            if (!Logger.JobDiagnostics)
+            {
+                // turning the setting back on starts every pawn fresh
+                if (loggedThisSpell.Count > 0)
+                {
+                    loggedThisSpell.Clear();
+                }
+                return;
+            }
+            if (newJob?.def == null || ___pawn == null)
             {
                 return;
             }
@@ -57,7 +72,27 @@ namespace DoNotBeLazy.Patches
                 {
                     return;
                 }
+                if (loggedForGame != Current.Game)
+                {
+                    loggedThisSpell.Clear();
+                    loggedForGame = Current.Game;
+                }
+                int pawnId = ___pawn.thingIDNumber;
                 if (!IdleJobDefNames.Contains(newJob.def.defName))
+                {
+                    // some other job: the idle spell is over
+                    if (loggedThisSpell.TryGetValue(pawnId, out HashSet<string> ended))
+                    {
+                        ended.Clear();
+                    }
+                    return;
+                }
+                if (!loggedThisSpell.TryGetValue(pawnId, out HashSet<string> seen))
+                {
+                    seen = new HashSet<string>();
+                    loggedThisSpell[pawnId] = seen;
+                }
+                if (!seen.Add(newJob.def.defName))
                 {
                     return;
                 }
