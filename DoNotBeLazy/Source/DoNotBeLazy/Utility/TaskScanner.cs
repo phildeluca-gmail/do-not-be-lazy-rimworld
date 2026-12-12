@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using RimWorld;
 using Verse;
 using Verse.AI;
@@ -504,6 +505,123 @@ namespace DoNotBeLazy.Utility
                     }
                 }
             }
+        }
+
+        // Q180.1-A, 2026-12-12. Why a clicked thing is or is not in the pool,
+        // naming the first check that rejects it - the same checks, in the
+        // same order, as ScanThings and PawnCanDo. Read-only (no reservation
+        // is taken; HasJobOnThing is asked as the real scan asks it), and run once
+        // per clicked frame or blueprint per order, never per candidate.
+        public static string ExplainPoolVerdict(Thing thing, IntVec3 center, int radius, Map map, WorkGiverDef def, List<Pawn> pawns, Predicate<Thing> filter, List<LocalTargetInfo> pool)
+        {
+            if (pool.Contains(thing))
+            {
+                return "in the pool";
+            }
+
+            if (!(def?.Worker is WorkGiver_Scanner scanner))
+            {
+                return "left out: the work giver is not a scanner";
+            }
+
+            if (!def.scanThings)
+            {
+                return "left out: the work giver does not scan things (scanThings false)";
+            }
+
+            if (thing.Map != map)
+            {
+                return "left out: not on this map";
+            }
+
+            var context = new ScanContext
+            {
+                Map = map,
+                Def = def,
+                Scanner = scanner,
+                Firefighting = FireCompat.IsFirefighting(def),
+                Members = new List<GroupMember>()
+            };
+
+            bool inCandidates = false;
+            bool anyCandidateList = false;
+            foreach (Pawn pawn in pawns)
+            {
+                if (pawn == null || !pawn.Spawned || pawn.Map != map)
+                {
+                    continue;
+                }
+
+                context.Members.Add(new GroupMember
+                {
+                    Pawn = pawn,
+                    AllowedArea = pawn.playerSettings?.AreaRestrictionInPawnCurrentMap
+                });
+
+                IEnumerable<Thing> candidates = scanner.PotentialWorkThingsGlobal(pawn);
+                if (candidates == null && !scanner.PotentialWorkThingRequest.IsUndefined)
+                {
+                    candidates = map.listerThings.ThingsMatching(scanner.PotentialWorkThingRequest);
+                }
+
+                if (candidates != null)
+                {
+                    anyCandidateList = true;
+                    if (candidates.Contains(thing))
+                    {
+                        inCandidates = true;
+                    }
+                }
+            }
+
+            if (context.Members.Count == 0)
+            {
+                return "left out: no eligible pawn is spawned on this map";
+            }
+
+            if (!inCandidates)
+            {
+                return anyCandidateList
+                    ? $"left out: not in the {def.defName} work giver's candidate list (its thing request is {scanner.PotentialWorkThingRequest}) - this work giver does not consider a {thing.GetType().Name}"
+                    : "left out: the work giver offers no candidate list";
+            }
+
+            // same order as ScanThings: candidate list, then filter, radius, fire
+            if (filter != null && !filter(thing))
+            {
+                return "left out: rejected by the order's target filter";
+            }
+
+            if ((thing.Position - center).LengthHorizontalSquared > radius * radius)
+            {
+                return "left out: outside the sweep radius";
+            }
+
+            if (!context.Firefighting && TargetIsBurning(thing, map))
+            {
+                return "left out: the target is burning";
+            }
+
+
+            var whys = new Dictionary<string, int>();
+            foreach (GroupMember member in context.Members)
+            {
+                if (!PawnCanDo(context, member, thing, out string why))
+                {
+                    whys.TryGetValue(why ?? "unknown", out int n);
+                    whys[why ?? "unknown"] = n + 1;
+                }
+            }
+
+            var summary = new List<string>();
+            foreach (KeyValuePair<string, int> kv in whys)
+            {
+                summary.Add(kv.Value + " pawn(s): " + kv.Key);
+            }
+
+            return summary.Count == 0
+                ? "left out: every checked pawn passes the per-pawn checks now, so the rejection happened earlier (not known)"
+                : "left out: first failing per-pawn check - " + string.Join("; ", summary.ToArray());
         }
 
         private static bool AlreadyWalked(List<IEnumerable<Thing>> walkedLists, IEnumerable<Thing> candidates)

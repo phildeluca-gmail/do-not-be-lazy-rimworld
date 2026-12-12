@@ -2036,6 +2036,10 @@ namespace DoNotBeLazy.Components
 
         public override void MapComponentTick()
         {
+            // Q180.1-A: before the early return - the order has just ended, so
+            // activeSweeps may well be empty. Does nothing unless a watch is open.
+            PollNextJobAfterOrder();
+
             if (activeSweeps.Count == 0 || Find.TickManager.TicksGame % StateCheckIntervalTicks != 0)
             {
                 return;
@@ -3442,6 +3446,232 @@ namespace DoNotBeLazy.Components
             endOrderAfterJob[pawn] = new KeyValuePair<Job, string>(runningJob, reason);
         }
 
+        // Q180.1-A, 2026-12-12 (dnbl-architecture.md section 61). One line per
+        // failed job on a sweep order, tied to the ORDER id: the end
+        // condition and what the code can see of the target at that moment.
+        // Bounded by the order itself - eight failures in a row end it, and
+        // a success resets the count - so this is per event, not per target
+        // evaluated. endedJob is usually already pooled here, so the target
+        // comes from lastAssignedTarget.
+        private void LogJobFailure(Pawn pawn, SweepOrder order, JobCondition condition, Job endedJob)
+        {
+            try
+            {
+                string id = OrderIdFor(pawn);
+                if (!lastAssignedTarget.TryGetValue(pawn, out LocalTargetInfo target))
+                {
+                    Logger.Order($"ORDER {id} job failed ({condition}): {pawn.LabelShort} {DescribeJob(endedJob)} on {order.WorkGiverDef.defName} - no pooled target was recorded for it");
+                    return;
+                }
+
+                consecutiveFailures.TryGetValue(pawn, out int soFar);
+                Logger.Order($"ORDER {id} job failed ({condition}): {pawn.LabelShort} {DescribeJob(endedJob)} on {order.WorkGiverDef.defName}, target {target} - {DescribeTargetState(pawn, target)}; failure {soFar + 1} of {MaxConsecutiveFailures} in a row");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Job failure log failed for {pawn?.LabelShort}: {ex.Message}");
+            }
+        }
+
+        // What the code can see of a target right now: gone, forbidden,
+        // reserved by whom, reachable, and for a blueprint or frame what it
+        // still needs. Read-only.
+        private static string DescribeTargetState(Pawn pawn, LocalTargetInfo target)
+        {
+            Map map = pawn.Map;
+            var parts = new List<string>();
+            Thing thing = target.HasThing ? target.Thing : null;
+
+            if (target.HasThing)
+            {
+                if (thing == null || thing.Destroyed)
+                {
+                    parts.Add("target destroyed or replaced");
+                    if (thing != null && map != null && thing.Position.InBounds(map))
+                    {
+                        var here = new List<string>();
+                        foreach (Thing t in map.thingGrid.ThingsListAt(thing.Position))
+                        {
+                            if (t is IConstructible)
+                            {
+                                here.Add(t.GetType().Name + " " + t.def.defName);
+                            }
+                        }
+                        if (here.Count > 0)
+                        {
+                            parts.Add("now at its cell: " + string.Join(", ", here.ToArray()));
+                        }
+                    }
+                    return string.Join("; ", parts.ToArray());
+                }
+
+                parts.Add(thing.Spawned ? "spawned" : "not spawned");
+                parts.Add(thing.GetType().Name + " " + thing.def.defName);
+            }
+            else if (!target.IsValid)
+            {
+                return "no valid target";
+            }
+            else
+            {
+                parts.Add("cell target");
+            }
+
+            if (map == null || !pawn.Spawned)
+            {
+                parts.Add("pawn is not spawned on a map");
+                return string.Join("; ", parts.ToArray());
+            }
+
+            // reservation and reach are asked on the pawn's map only
+            if (thing != null && (!thing.Spawned || thing.Map != map))
+            {
+                parts.Add("not on the pawn's map");
+                return string.Join("; ", parts.ToArray());
+            }
+
+            if (thing == null && !target.Cell.InBounds(map))
+            {
+                parts.Add("cell out of bounds");
+                return string.Join("; ", parts.ToArray());
+            }
+
+            if (thing != null)
+            {
+                parts.Add(thing.IsForbidden(pawn) ? "forbidden to this pawn" : "not forbidden");
+            }
+
+            Pawn reserver = map.reservationManager.FirstRespectedReserver(target, pawn);
+            parts.Add(reserver != null ? "reserved by " + reserver.LabelShort : "reserved by nobody else");
+            parts.Add(map.reservationManager.CanReserve(pawn, target) ? "can reserve" : "cannot reserve");
+            parts.Add(pawn.CanReach(target, PathEndMode.Touch, Danger.Deadly) ? "reachable" : "unreachable");
+
+            if (thing is Frame frame)
+            {
+                parts.Add($"frame work left {frame.WorkLeft:0}");
+            }
+            else if (thing is Blueprint)
+            {
+                parts.Add("blueprint, not yet delivered to");
+            }
+
+            // IConstructible.TotalMaterialCost / ThingCountNeeded (verified by
+            // reflection 2026-12-12): what the frame or blueprint still needs
+            // delivered. Read-only.
+            if (thing is IConstructible constructible)
+            {
+                var needs = new List<string>();
+                List<ThingDefCountClass> cost = constructible.TotalMaterialCost();
+                if (cost != null)
+                {
+                    foreach (ThingDefCountClass entry in cost)
+                    {
+                        if (entry?.thingDef == null) continue;
+                        int need = constructible.ThingCountNeeded(entry.thingDef);
+                        if (need > 0)
+                        {
+                            needs.Add($"{entry.thingDef.defName} {need}/{entry.count}");
+                        }
+                    }
+                }
+                parts.Add(needs.Count > 0 ? "materials still needed: " + string.Join(", ", needs.ToArray()) : "no materials still needed");
+            }
+
+            return string.Join("; ", parts.ToArray());
+        }
+
+        // Q180.1-A: the pawn's next job after an order ends, written once.
+        // EndOrder cannot know it - the next job usually starts after the
+        // order is gone - so the ending is remembered here and the first
+        // tick that sees a different job writes the line.
+        private struct AfterOrderWatch
+        {
+            public string OrderId;
+            public int EndedTick;
+            public int EndedJobLoadId;
+            public string Reason;
+        }
+
+        private readonly Dictionary<Pawn, AfterOrderWatch> afterOrderWatch = new Dictionary<Pawn, AfterOrderWatch>();
+        private const int AfterOrderWatchTicks = 300;
+
+        private void WatchNextJobAfterOrder(Pawn pawn, string orderId, string reason)
+        {
+            // EndOrder can run while no game is ticking (load, teardown)
+            if (Find.TickManager == null)
+            {
+                return;
+            }
+
+            Job current = pawn.jobs?.curJob;
+            afterOrderWatch[pawn] = new AfterOrderWatch
+            {
+                OrderId = orderId,
+                EndedTick = Find.TickManager.TicksGame,
+                EndedJobLoadId = current != null ? current.loadID : -1,
+                Reason = reason
+            };
+        }
+
+        private void PollNextJobAfterOrder()
+        {
+            if (afterOrderWatch.Count == 0)
+            {
+                return;
+            }
+
+            List<Pawn> done = null;
+            try
+            {
+                int now = Find.TickManager.TicksGame;
+                foreach (KeyValuePair<Pawn, AfterOrderWatch> entry in afterOrderWatch)
+                {
+                    Pawn pawn = entry.Key;
+                    AfterOrderWatch watch = entry.Value;
+                    string line = null;
+
+                    if (pawn == null || pawn.Dead || pawn.Destroyed)
+                    {
+                        line = "pawn gone";
+                    }
+                    else
+                    {
+                        Job job = pawn.jobs?.curJob;
+                        if (job != null && job.def != null && job.loadID != watch.EndedJobLoadId)
+                        {
+                            line = $"{pawn.LabelShort} is now on {DescribeJob(job)}, target {job.targetA}, playerForced {job.playerForced}, from {DescribeJobSource(job)}, {now - watch.EndedTick} ticks after the order ended";
+                        }
+                        else if (now - watch.EndedTick >= AfterOrderWatchTicks)
+                        {
+                            line = $"{pawn.LabelShort} still on the job it had when the order ended, {AfterOrderWatchTicks} ticks later ({DescribeJob(job)})";
+                        }
+                    }
+
+                    if (line != null)
+                    {
+                        Logger.Order($"ORDER {watch.OrderId} next job: {line}");
+                        if (done == null) done = new List<Pawn>();
+                        done.Add(pawn);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // never let a log line break the tick: drop every watch
+                Logger.Warning($"Next-job watch failed: {ex.Message}");
+                afterOrderWatch.Clear();
+                return;
+            }
+
+            if (done != null)
+            {
+                foreach (Pawn p in done)
+                {
+                    afterOrderWatch.Remove(p);
+                }
+            }
+        }
+
         public void RemoveSweep(Pawn pawn, string reason)
         {
             EndOrder(pawn, reason);
@@ -3583,6 +3813,12 @@ namespace DoNotBeLazy.Components
                     : $", the pawn is now on {DescribeJob(current)}";
 
                 Logger.Message($"{pawn.LabelShort}: sweep ended - {reason} ({ending.WorkGiverDef.defName}){doingNow}");
+
+                // Q180.1-A: watch for the pawn's next job (outside the locked region below)
+                if (orderIds.TryGetValue(pawn, out string watchId))
+                {
+                    WatchNextJobAfterOrder(pawn, watchId, reason);
+                }
 
                 // LOCKED (dnbl H2) - passed 5x in play 2026-10-05; do not change without the user's explicit order.
                 if (orderIds.TryGetValue(pawn, out string endedId))
@@ -6802,6 +7038,37 @@ namespace DoNotBeLazy.Components
             return record == null || record.TotallyDisabled ? 0 : record.Level;
         }
 
+        private void LogClickedConstructionVerdict(IntVec3 clickCell, int radius, WorkGiverDef def, List<Pawn> pawns, Predicate<Thing> filter, List<LocalTargetInfo> pool)
+        {
+            try
+            {
+                if (!clickCell.InBounds(map))
+                {
+                    return;
+                }
+
+                // copy: the cell's list can change under the checks
+                var clicked = new List<Thing>();
+                foreach (Thing t in map.thingGrid.ThingsListAt(clickCell))
+                {
+                    if (t is IConstructible)
+                    {
+                        clicked.Add(t);
+                    }
+                }
+
+                foreach (Thing t in clicked)
+                {
+                    string verdict = TaskScanner.ExplainPoolVerdict(t, clickCell, radius, map, def, pawns, filter, pool);
+                    Logger.Message($"BeginSweep {def.defName}: clicked {t.GetType().Name} {t.def.defName} at {t.Position} - {verdict}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Clicked-construction log failed: {ex.Message}");
+            }
+        }
+
         private void BeginAreaSweep(List<Pawn> eligiblePawns, IntVec3 clickCell, WorkGiverDef workGiverDef, WorkGiver_Scanner scanner, Predicate<Thing> targetFilter, string orderKind, bool queueOrder)
         {
             // THE RULE, in the user's words: "The group should drop the pawns
@@ -6826,6 +7093,11 @@ namespace DoNotBeLazy.Components
             // SweepOrder.CenterOut
             bool centerOut = DoNotBeLazyMod.Settings.centerOutOrder;
             List<LocalTargetInfo> pool = TaskScanner.FindTargetsForGroup(clickCell, radius, map, workGiverDef, eligiblePawns, out List<Pawn> able, 0, targetFilter);
+            // Q180.1-A (2026-12-12): one line per clicked frame or blueprint
+            // saying whether it is in the pool and, if not, the check that
+            // rejected it. Once per order, never per candidate.
+            LogClickedConstructionVerdict(clickCell, radius, workGiverDef, eligiblePawns, targetFilter, pool);
+
             if (pool.Count == 0)
             {
                 // the clicked target had a job or the option wouldn't have
@@ -7381,6 +7653,10 @@ namespace DoNotBeLazy.Components
                     ? pooled
                     : endedJob?.targetA ?? LocalTargetInfo.Invalid;
 
+            // Q180.1-A (2026-12-12): one line per failed job, before
+            // NoteTargetFailure clears the target. See LogJobFailure.
+            LogJobFailure(pawn, order, condition, endedJob);
+
             NoteTargetFailure(pawn, order, condition);
 
             consecutiveFailures.TryGetValue(pawn, out int failures);
@@ -7697,6 +7973,45 @@ namespace DoNotBeLazy.Components
             return $" - {all.Count} target{(all.Count == 1 ? "" : "s")} dropped after repeated failures: {list}";
         }
 
+        // loadID of the last forced job whose origin TryResumeFromNeed logged,
+        // per pawn, so the "queued by" line is written once per job, not once
+        // per poll. loadID, not the Job reference: vanilla pools Job objects
+        // (JobMaker.ReturnToPool), so a recycled instance could compare equal.
+        private static readonly Dictionary<Pawn, int> pauseCheckLogged = new Dictionary<Pawn, int>();
+
+        // A player-forced job with no mod-issued mark that still does the
+        // paused order's work. Station order: the job's targetA is the order's
+        // own station, and for a DoBill (targetA is the bench) the ordered bill
+        // when the order names one; any other job there needs the order's
+        // WorkGiverDef. Area order: the order's WorkGiverDef on a target inside
+        // the order's scope (radius and TargetFilter, InOrderScope).
+        private static bool IsPausedOrderOwnWork(Job job, SweepOrder order)
+        {
+            if (job == null || order == null)
+            {
+                return false;
+            }
+
+            if (order.WorkstationTarget != null)
+            {
+                if (job.targetA.Thing != order.WorkstationTarget)
+                {
+                    return false;
+                }
+
+                if (job.def == JobDefOf.DoBill)
+                {
+                    return order.BillLoadId == null
+                        || (job.bill != null && job.bill.GetUniqueLoadID() == order.BillLoadId);
+                }
+
+                return job.workGiverDef != null && job.workGiverDef == order.WorkGiverDef;
+            }
+
+            return job.workGiverDef != null && job.workGiverDef == order.WorkGiverDef
+                && InOrderScope(order, job.targetA);
+        }
+
         // Poll a paused pawn and put it back on its order once the need it
         // stopped for is dealt with. Returns true when it acted, so the
         // caller skips the retries - a pawn that just resumed has a job.
@@ -7714,8 +8029,25 @@ namespace DoNotBeLazy.Components
             if (!pawn.Drafted && clicked != null
                 && clicked.playerForced && !IsModIssued(clicked))
             {
-                ClearSweeps(pawn, $"the player gave this pawn a different order (now on {DescribeJob(clicked)}) during a pause");
-                return true;
+                // 2026-12-12 (Q190, Hawk DNBL-1053-67): a forced job that does
+                // the paused order's own work (its WorkGiverDef, or a bill at
+                // its bench) is the order's, not a new player order. It came
+                // out of the pawn's queue after the meal with no mod-issued
+                // mark. Log once per job, then fall through and resume.
+                bool ownWork = IsPausedOrderOwnWork(clicked, order);
+                if (!pauseCheckLogged.TryGetValue(pawn, out int loggedJobId) || loggedJobId != clicked.loadID)
+                {
+                    pauseCheckLogged[pawn] = clicked.loadID;
+                    Logger.Message($"{pawn.LabelShort}: during a pause on {order.WorkGiverDef.defName}, the player-forced job {DescribeJob(clicked)} was queued by: "
+                        + (ownWork ? "matched order (the paused order's own work at its bench, bill or scope, no mod-issued mark) - order kept" : "foreign (not mod-issued, not this order's work) - order ends"));
+                }
+
+                if (!ownWork)
+                {
+                    pauseCheckLogged.Remove(pawn);
+                    ClearSweeps(pawn, $"the player gave this pawn a different order (now on {DescribeJob(clicked)}) during a pause");
+                    return true;
+                }
             }
 
             if (!NeedMonitor.NeedsSatisfied(pawn))
@@ -7732,6 +8064,7 @@ namespace DoNotBeLazy.Components
             List<QueuedJob> heldSteps = TakeHeldSteps(pawn);
             Job pausedJob = TakeInterruptedJob(pawn, out bool pausedWasOrderStep);
             pausedForNeed.Remove(pawn);
+            pauseCheckLogged.Remove(pawn);
             LogResume(pawn, paused, order);
             ResumeInterruptedOrAssign(pawn, order, pausedJob, pausedWasOrderStep);
             GiveBackSteps(pawn, heldSteps);
