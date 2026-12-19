@@ -1596,7 +1596,7 @@ namespace DoNotBeLazy.Components
             }
 
             mapComponentTickExceptionLogExpiry[pawn] = now + MapComponentTickExceptionQuietTicks;
-            Logger.Warning($"{pawn.LabelShort}: exception during this pawn's turn in the sweep tick pass - skipping {pawn.LabelShort} this tick and continuing with the rest of the pass: {ex}");
+            Logger.Warning($"{Logger.Who(pawn)}: exception during this pawn's turn in the sweep tick pass - skipping {pawn.LabelShort} this tick and continuing with the rest of the pass: {ex}");
         }
 
         // Not throttled: unlike the tick-pass guard above, this fires at most
@@ -1608,7 +1608,7 @@ namespace DoNotBeLazy.Components
         // asked in turn.
         private static void GroupOrderPawnExceptionCaught(Pawn pawn, string workGiverDefName, Exception ex)
         {
-            Logger.Warning($"{pawn.LabelShort}: exception while asking for a job on {workGiverDefName} - {pawn.LabelShort} does not join this order, rest of the group is still asked: {ex}");
+            Logger.Warning($"{Logger.Who(pawn)}: exception while asking for a job on {workGiverDefName} - {pawn.LabelShort} does not join this order, rest of the group is still asked: {ex}");
         }
 
         // Fixed 2026-09-26 - seen live at 21:53:48: Noob's own job ending
@@ -1649,7 +1649,7 @@ namespace DoNotBeLazy.Components
 
             giveJobFailedLogExpiry[pawn] = now + GiveJobFailedQuietTicks;
             // Full exception now written to log instead of just the type name - 2026-09-26
-            Logger.Warning($"{pawn.LabelShort}: declined {DescribeJob(job)} - exception starting it reentrantly: {ex.ToString()}; vanilla will end the half-started job on its own next tick and we'll pick {pawn.LabelShort} back up from there");
+            Logger.Warning($"{Logger.Who(pawn)}: declined {DescribeJob(job)} - exception starting it reentrantly: {ex.ToString()}; vanilla will end the half-started job on its own next tick and we'll pick {pawn.LabelShort} back up from there");
         }
 
         // every TryTakeOrderedJob in the mod goes through here - see
@@ -2115,7 +2115,7 @@ namespace DoNotBeLazy.Components
                         if (!missingSweepStateLogExpiry.TryGetValue(pawn, out int expiry) || now >= expiry)
                         {
                             missingSweepStateLogExpiry[pawn] = now + MissingSweepStateQuietTicks;
-                            string vanishedMsg = $"{pawn.LabelShort}: sweep state vanished mid-tick (no activeSweeps entry left by the time this pass reached it) - skipping this pawn this tick rather than crash the rest of the pass";
+                            string vanishedMsg = $"{Logger.Who(pawn)}: sweep state vanished mid-tick (no activeSweeps entry left by the time this pass reached it) - skipping this pawn this tick rather than crash the rest of the pass";
                             // expected race when the order ended earlier this same tick
                             if (lastSweepEndTick.TryGetValue(pawn, out int endedTick) && endedTick == now)
                             {
@@ -2127,6 +2127,12 @@ namespace DoNotBeLazy.Components
                             }
                         }
 
+                        continue;
+                    }
+
+                    // Section 70 (2026-12-18): a transport pod launched mid-order.
+                    if (TryEndGoneTargetOrder(pawn, activeOrder))
+                    {
                         continue;
                     }
 
@@ -3469,7 +3475,7 @@ namespace DoNotBeLazy.Components
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Job failure log failed for {pawn?.LabelShort}: {ex.Message}");
+                Logger.Warning($"Job failure log failed for {Logger.Who(pawn)}: {ex.Message}");
             }
         }
 
@@ -3672,6 +3678,114 @@ namespace DoNotBeLazy.Components
             }
         }
 
+        // Section 70, 2026-12-18 order: "I launched the pod. Clear the jobs
+        // related to that." Polled from MapComponentTick every 60 ticks; a
+        // few lookups per pawn. Two cases:
+        // 1. The pawn is on the stuffing job we handed out and that job's
+        //    fixed destination (transport pod or vehicle) is gone. Covers
+        //    area orders too: a LoadTransporters * order is an area sweep with
+        //    no WorkstationTarget, the pod is only the job's target. The
+        //    driver sends what is carried to storage, drops the queued jobs
+        //    for the target, and the order ends when that trip has ended.
+        // 2. A vehicle order (WorkstationTarget) whose vehicle is gone, the
+        //    pawn not on such a trip. Queued jobs and orders for it are
+        //    dropped and the order ends now; a storage-delivery job of ours
+        //    is let finish first. EndOrder keeps registered cargo for
+        //    KeptCargo to send to storage (DropRegisteredCargoOnLeaving).
+        // Returns true only on the pass that acted.
+        private bool TryEndGoneTargetOrder(Pawn pawn, SweepOrder order)
+        {
+            ourJob.TryGetValue(pawn, out Job mine);
+            Job cur = pawn.jobs?.curJob;
+            bool onOurJob = mine != null && ReferenceEquals(cur, mine);
+
+            if (onOurJob && pawn.jobs.curDriver is JobDriver_StuffAndHaul driver && driver.AbandonGoneFixedTarget())
+            {
+                return true;
+            }
+
+            Thing target = order.WorkstationTarget;
+            if (target == null || !VehicleCompat.IsPersistentTargetWork(order.WorkGiverDef)
+                || (!target.Destroyed && target.Spawned && target.Map == map)
+                || endOrderAfterJob.ContainsKey(pawn))
+            {
+                return false;
+            }
+
+            // Section 71 (2026-12-18): already held behind a need pause.
+            if (goneTargetHold.TryGetValue(pawn, out string heldReason))
+            {
+                return ServeGoneTargetHold(pawn, heldReason);
+            }
+
+            int droppedJobs = JobDriver_StuffAndHaul.DropQueuedJobsFor(pawn, target);
+            int droppedOrders = 0;
+            if (queuedOrders.TryGetValue(pawn, out List<SweepOrder> queue))
+            {
+                droppedOrders = queue.RemoveAll(o => ReferenceEquals(o.WorkstationTarget, target));
+            }
+            string reason = $"target launched/left the map ({target.LabelShort}), {droppedJobs} queued job(s) and {droppedOrders} queued order(s) for it dropped";
+
+            // Section 71 (2026-12-18, Q200.1-A): the pawn is paused for a need
+            // (or a draft). Ending the order now would start its next queued
+            // order at once and cut the meal short, so the order is held and
+            // the ending, with the next queued order, waits for the pause to
+            // be served. The held order is never resumed toward the gone target:
+            // this function runs before TryResumeFromNeed and answers true, and
+            // Notify_JobEnded skips a held pawn.
+            if (pausedForNeed.ContainsKey(pawn) && !onOurJob)
+            {
+                goneTargetHold[pawn] = reason;
+                Logger.Message($"{pawn.LabelShort}: {target.LabelShort} left the map while the pawn is paused for {pausedForNeed[pawn].need}; the {order.WorkGiverDef.defName} order is held and ends, with the next queued order starting, once the pause is served");
+                return true;
+            }
+
+            if (onOurJob && cur.def == DnblJobDefOf.StuffAndHaul)
+            {
+                // a delivery to storage: the order ends once it has
+                EndOrderWhenJobEnds(pawn, mine, reason);
+                return true;
+            }
+
+            RemoveSweep(pawn, reason);
+
+            if (onOurJob && ReferenceEquals(pawn.jobs?.curJob, mine))
+            {
+                pawn.jobs.EndCurrentJob(JobCondition.InterruptForced, true);
+            }
+            return true;
+        }
+
+        // Section 71. Orders ended by a gone target but held while the pawn
+        // is paused for a need; value is the ending reason.
+        private readonly Dictionary<Pawn, string> goneTargetHold = new Dictionary<Pawn, string>();
+
+        // Returns true: the pawn is skipped by the rest of the pass either way.
+        private bool ServeGoneTargetHold(Pawn pawn, string reason)
+        {
+            // As TryResumeFromNeed: a player-forced job that is not ours means
+            // the player took the pawn; the order and its queue end now.
+            Job clicked = pawn.jobs?.curJob;
+            if (!pawn.Drafted && clicked != null && clicked.playerForced && !IsModIssued(clicked))
+            {
+                goneTargetHold.Remove(pawn);
+                ClearSweeps(pawn, $"{reason}; the player gave this pawn a different order (now on {DescribeJob(clicked)}) during the held pause");
+                return true;
+            }
+
+            if (pausedForNeed.TryGetValue(pawn, out PauseInfo paused)
+                && paused.need != "Power"
+                && (pawn.Drafted || !NeedMonitor.NeedsSatisfied(pawn) || HoldForOwnNeedJob(pawn, paused)))
+            {
+                return true;
+            }
+
+            goneTargetHold.Remove(pawn);
+            Logger.Message($"{pawn.LabelShort}: the pause is served; releasing the held order ({reason})");
+            RemoveSweep(pawn, reason);
+            return true;
+        }
+
         public void RemoveSweep(Pawn pawn, string reason)
         {
             EndOrder(pawn, reason);
@@ -3723,7 +3837,7 @@ namespace DoNotBeLazy.Components
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Mental break log failed for {pawn?.LabelShort}: {ex.Message}");
+                Logger.Warning($"Mental break log failed for {Logger.Who(pawn)}: {ex.Message}");
             }
         }
 
@@ -3765,6 +3879,17 @@ namespace DoNotBeLazy.Components
 
             if (held.Count == 0)
             {
+                return;
+            }
+
+            // Section 70 (2026-12-18): the vehicle left the map. The cargo is
+            // not dropped on the floor; KeptCargo sends it to storage (and
+            // still drops it at its own deadline if that cannot happen).
+            Thing target = ending.WorkstationTarget;
+            if (target != null && (target.Destroyed || !target.Spawned || target.Map != pawn.Map)
+                && pawn.Spawned && !pawn.Dead && !pawn.Downed)
+            {
+                KeptCargo.Keep(pawn, held.Count, $"order ended, {target.LabelShort} left the map");
                 return;
             }
 
@@ -3838,6 +3963,7 @@ namespace DoNotBeLazy.Components
             endOrderAfterJob.Remove(pawn);
             DiscardHeldSteps(pawn);
             pausedForNeed.Remove(pawn);
+            goneTargetHold.Remove(pawn);
             consecutiveFailures.Remove(pawn);
             ClearUncountedState(pawn);
             lastAssignedTarget.Remove(pawn);
@@ -4642,7 +4768,7 @@ namespace DoNotBeLazy.Components
             }
             catch (Exception ex)
             {
-                Logger.Warning($"{pawn.LabelShort}: vanilla's drug search (FindDrugFor) threw {(ex.InnerException ?? ex).GetType().Name}: {(ex.InnerException ?? ex).Message} - no drug job given");
+                Logger.Warning($"{Logger.Who(pawn)}: vanilla's drug search (FindDrugFor) threw {(ex.InnerException ?? ex).GetType().Name}: {(ex.InnerException ?? ex).Message} - no drug job given");
                 return null;
             }
 
@@ -4738,7 +4864,7 @@ namespace DoNotBeLazy.Components
                 {
                     paused.cravingDeclineReason = decline;
                     pausedForNeed[pawn] = paused;
-                    Logger.Warning($"{pawn.LabelShort}: {tag}paused for {NeedMonitor.DescribeCraving(need)} but no drug could be given - {decline}; the craving is set aside for {CravingRetryTicks} ticks and the order resumes ({NeedMonitor.LevelsText(pawn)})");
+                    Logger.Warning($"{Logger.Who(pawn)}: {tag}paused for {NeedMonitor.DescribeCraving(need)} but no drug could be given - {decline}; the craving is set aside for {CravingRetryTicks} ticks and the order resumes ({NeedMonitor.LevelsText(pawn)})");
                 }
 
                 return false;
@@ -4749,7 +4875,7 @@ namespace DoNotBeLazy.Components
             if (!GiveNeedJob(pawn, drugJob, "forced drug"))
             {
                 NeedMonitor.BlockCraving(pawn, CravingRetryTicks);
-                Logger.Warning($"{pawn.LabelShort}: {tag}the game refused the drug job {DescribeJob(drugJob)} for {NeedMonitor.DescribeCraving(need)} - craving set aside for {CravingRetryTicks} ticks");
+                Logger.Warning($"{Logger.Who(pawn)}: {tag}the game refused the drug job {DescribeJob(drugJob)} for {NeedMonitor.DescribeCraving(need)} - craving set aside for {CravingRetryTicks} ticks");
                 return false;
             }
 
@@ -4972,7 +5098,7 @@ namespace DoNotBeLazy.Components
                 pausedForNeed[pawn] = paused;
             }
 
-            Logger.Warning($"{pawn.LabelShort}: {tag}paused for Food but no food could be forced - {declineReason} ({candidateCount} candidates considered)");
+            Logger.Warning($"{Logger.Who(pawn)}: {tag}paused for Food but no food could be forced - {declineReason} ({candidateCount} candidates considered)");
         }
 
         // Section 21, revised 2026-09-28, verbatim "3,4 yes" (Lerb, forced
@@ -5161,7 +5287,7 @@ namespace DoNotBeLazy.Components
                     return;
                 }
 
-                Logger.Warning($"{pawn.LabelShort}: {FoodStuckWarnTicks} ticks after a Food pause began Food is satisfied, but {held} is still at or below its threshold and has not been served; now on: {nowDoing} ({NeedMonitor.LevelsText(pawn)})");
+                Logger.Warning($"{Logger.Who(pawn)}: {FoodStuckWarnTicks} ticks after a Food pause began Food is satisfied, but {held} is still at or below its threshold and has not been served; now on: {nowDoing} ({NeedMonitor.LevelsText(pawn)})");
                 ScreenNote(pawn, $"{pawn.LabelShort}: paused a long time - Food is fine, not yet served: {held}");
             }
             else
@@ -5177,7 +5303,7 @@ namespace DoNotBeLazy.Components
                         : "no meal was forced";
                 string target = curJob?.targetA.Thing?.LabelShort ?? (curJob != null && curJob.targetA.IsValid ? curJob.targetA.Cell.ToString() : "none");
                 string nowText = curJob == null ? "no job" : $"{DescribeJob(curJob)} from {DescribeJobSource(curJob)}, target {target}";
-                Logger.Warning($"{pawn.LabelShort}: still paused and not eating {FoodStuckWarnTicks} ticks after the pause began - {what}. Now on: {nowText}. Levels: {NeedMonitor.LevelsText(pawn)}; still under threshold: {held}");
+                Logger.Warning($"{Logger.Who(pawn)}: still paused and not eating {FoodStuckWarnTicks} ticks after the pause began - {what}. Now on: {nowText}. Levels: {NeedMonitor.LevelsText(pawn)}; still under threshold: {held}");
                 ScreenNote(pawn, $"{pawn.LabelShort}: paused a long time and not eating - still under: {held}");
             }
         }
@@ -7380,6 +7506,14 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            // Section 71: held behind a need pause because its target left the
+            // map; TryEndGoneTargetOrder releases it, never a resume here. A
+            // held pawn still paused runs the meal/drug bookkeeping below first.
+            if (goneTargetHold.ContainsKey(pawn) && !pausedForNeed.ContainsKey(pawn))
+            {
+                return;
+            }
+
             if (pausedForNeed.TryGetValue(pawn, out PauseInfo paused))
             {
                 // Section 21, added 2026-09-28 per the logging standard
@@ -7417,6 +7551,12 @@ namespace DoNotBeLazy.Components
                     Job after = pawn.jobs?.curJob;
                     string afterText = after == null ? "nothing - pawn is idle" : $"{DescribeJob(after)} from {DescribeJobSource(after)}";
                     Logger.Message($"{pawn.LabelShort}: vanilla Ingest we deferred to ended {condition} while still paused for Food - now on {afterText} ({NeedMonitor.LevelsText(pawn)})");
+                }
+
+                // Section 71: the hold, not a resume, ends this pause.
+                if (goneTargetHold.ContainsKey(pawn))
+                {
+                    return;
                 }
 
                 // This is NOT a sweep task ending - the pawn is off dealing
@@ -9241,7 +9381,7 @@ namespace DoNotBeLazy.Components
             }
             catch (Exception ex)
             {
-                Logger.Warning($"{pawn?.LabelShort}: * build progress note threw, ignored: {ex.Message}");
+                Logger.Warning($"{Logger.Who(pawn)}: * build progress note threw, ignored: {ex.Message}");
             }
         }
 

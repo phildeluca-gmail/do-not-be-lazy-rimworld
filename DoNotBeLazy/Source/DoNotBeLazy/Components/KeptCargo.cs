@@ -103,7 +103,7 @@ namespace DoNotBeLazy.Components
                 catch (System.Exception ex)
                 {
                     keptSince.Remove(pawn);
-                    Logger.Warning($"KeptCargo check for {pawn?.LabelShort} threw {ex.GetType().Name}: {ex.Message}; no longer tracked");
+                    Logger.Warning($"KeptCargo check for {Logger.Who(pawn)} threw {ex.GetType().Name}: {ex.Message}; no longer tracked");
                 }
             }
         }

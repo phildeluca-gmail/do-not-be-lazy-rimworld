@@ -126,7 +126,7 @@ namespace DoNotBeLazy.Components
                         if (!quietUntil.TryGetValue(pawn, out int until) || now >= until)
                         {
                             quietUntil[pawn] = now + AfterDeclineQuietTicks;
-                            Logger.Warning($"{pawn.LabelShort}: safety net check failed, skipping this pawn: {ex}");
+                            Logger.Warning($"{Logger.Who(pawn)}: safety net check failed, skipping this pawn: {ex}");
                         }
                     }
                 }

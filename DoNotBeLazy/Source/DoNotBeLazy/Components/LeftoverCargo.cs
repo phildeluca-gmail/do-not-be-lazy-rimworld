@@ -461,7 +461,7 @@ namespace DoNotBeLazy.Components
                             // throttled too in case job starts re-mark the pawn
                             if (pawn != null && ThrottleAllows(pawn, "evaluation threw " + ex.GetType().Name))
                             {
-                                Logger.Warning($"{pawn.LabelShort}: leftover check marked but not completed - {ex.GetType().Name}: {ex.Message}");
+                                Logger.Warning($"{Logger.Who(pawn)}: leftover check marked but not completed - {ex.GetType().Name}: {ex.Message}");
                             }
                         }
                     }
@@ -1049,7 +1049,7 @@ namespace DoNotBeLazy.Components
             }
             catch (Exception ex)
             {
-                Logger.Warning($"{pawn.LabelShort}: DropDisallowed failed: {ex.GetType().Name}: {ex.Message}");
+                Logger.Warning($"{Logger.Who(pawn)}: DropDisallowed failed: {ex.GetType().Name}: {ex.Message}");
             }
             return "dropped: " + (dropped.Count > 0 ? string.Join(", ", dropped.ToArray()) : "nothing")
                 + "; kept: " + (kept.Count > 0 ? string.Join(", ", kept.ToArray()) : "nothing");
@@ -1085,7 +1085,7 @@ namespace DoNotBeLazy.Components
             }
             catch (Exception ex)
             {
-                Logger.Warning($"{p.pawn?.LabelShort}: DropDeliveryGoods failed: {ex.GetType().Name}: {ex.Message}");
+                Logger.Warning($"{Logger.Who(p.pawn)}: DropDeliveryGoods failed: {ex.GetType().Name}: {ex.Message}");
             }
             return "dropped: " + (dropped.Count > 0 ? string.Join(", ", dropped.ToArray()) : "nothing")
                 + "; kept: " + (kept.Count > 0 ? string.Join(", ", kept.ToArray()) : "nothing");

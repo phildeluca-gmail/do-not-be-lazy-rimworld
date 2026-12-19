@@ -145,6 +145,36 @@ namespace DoNotBeLazy.Core
             Verse.Log.Message(Prefix + text);
         }
 
+        // Pawn name plus the map the pawn is on, "Porthos [Destroyed settlement]",
+        // used at the head of every warning that names a pawn (2026-12-12 order:
+        // "add the map name to warning lines") - the colony has many maps.
+        // MapHeld is the map a pawn is on even when carried or in a container;
+        // null means the pawn is off every map (caravan, world, dead and gone).
+        // Map.Parent is the MapParent world object, whose LabelCap is the name
+        // the player sees ("Citadel 1"); a map with no parent gets "map N".
+        public static string Who(Verse.Pawn pawn)
+        {
+            if (pawn == null)
+            {
+                return "unknown pawn [no map]";
+            }
+
+            string where;
+            try
+            {
+                Verse.Map map = pawn.MapHeld;
+                where = map == null
+                    ? "world"
+                    : map.Parent == null ? "map " + map.Index : map.Parent.LabelCap.ToString();
+            }
+            catch (System.Exception)
+            {
+                where = "map unknown";
+            }
+
+            return pawn.LabelShort + " [" + where + "]";
+        }
+
         // Warnings and errors go BOTH places: the file, so the mod's own log
         // is complete on its own and can be read without Player.log beside
         // it, and Verse.Log, because a broken mod has to be visible in-game.

@@ -146,7 +146,7 @@ namespace DoNotBeLazy.Patches
             catch (System.Exception ex)
             {
                 if (faultLogged.Add(transporter.parent.thingIDNumber))
-                    Logger.Warning($"{pawn.LabelShort}: FindThingToLoad threw {ex.GetType().Name} for {transporter.parent.LabelShort} - offering no load job for it (vanilla's own job would throw the same way when it starts)");
+                    Logger.Warning($"{Logger.Who(pawn)}: FindThingToLoad threw {ex.GetType().Name} for {transporter.parent.LabelShort} - offering no load job for it (vanilla's own job would throw the same way when it starts)");
                 // Review 2026-11-07: vanilla's HaulToTransporter.Notify_Starting
                 // calls FindThingToLoad itself, so handing its job back threw
                 // inside the job hand-off and looped. No job at all instead.

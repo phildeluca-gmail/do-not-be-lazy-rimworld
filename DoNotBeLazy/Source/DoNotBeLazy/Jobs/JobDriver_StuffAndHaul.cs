@@ -163,6 +163,15 @@ namespace DoNotBeLazy.Jobs
         // job (2026-11-11), which wrote "stuffing job started" twice.
         private bool startLogged;
 
+        // Section 70 (2026-12-18): the fixed destination (transport pod,
+        // vehicle) left the map mid-trip. Set once, by whichever of the
+        // gather loop, `deliver` or SweepManager.TryEndGoneTargetOrder sees
+        // it first, so the storage redirect and its line happen once per job.
+        // deliverToil is the trip's `deliver` toil, kept so SweepManager can
+        // send the trip there from outside the toils.
+        private bool fixedTargetGoneNoted;
+        private Toil deliverToil;
+
         // Item types skipped this trip because no storage accepts them (Q43).
         private readonly HashSet<ThingDef> noStorageLogged = new HashSet<ThingDef>();
 
@@ -718,6 +727,7 @@ namespace DoNotBeLazy.Jobs
             // pattern vanilla's own JobDriver_HaulToCell and PUAH's drivers
             // use.
             Toil deliver = new Toil();
+            deliverToil = deliver;
             Toil refreshClaims = RefreshClaimsToil();
             Toil moveToCarry = new Toil();
             Toil carryToCell = Toils_Haul.CarryHauledThingToCell(TargetIndex.B);
@@ -806,8 +816,21 @@ namespace DoNotBeLazy.Jobs
                     if (scannerFault != null)
                     {
                         int dropped = DropQueuedJobsFor(pawn, persistentTarget);
-                        Logger.Warning($"{pawn.LabelShort}: cannot look for more for {persistentTarget.LabelShort} ({scannerFault}) - taking {carried.Count} carried stack(s) to storage, dropped {dropped} queued job(s) for it, ending the trip");
+                        string faultLine = $"{Logger.Who(pawn)}: cannot look for more for {persistentTarget.LabelShort} ({scannerFault}) - taking {carried.Count} carried stack(s) to storage, dropped {dropped} queued job(s) for it, ending the trip";
+                        // 2026-12-18 order: a target that is simply gone is an
+                        // ordinary ending, written to our file only (no WARN
+                        // tag, nothing in Player.log). A scanner that threw
+                        // stays a warning.
+                        if (scannerFault.StartsWith("the target is no longer spawned"))
+                        {
+                            Logger.Always(faultLine);
+                        }
+                        else
+                        {
+                            Logger.Warning(faultLine);
+                        }
                         toStorage.UnionWith(carried);
+                        fixedTargetGoneNoted = true;
                         // Review 2026-11-07: a thrown scanner means the target
                         // is broken for good; end the pawn's order on it so
                         // the next hand-out does not throw again. The carried
@@ -1216,10 +1239,18 @@ namespace DoNotBeLazy.Jobs
                     return;
                 }
 
+                // Section 70: the pod/vehicle left the map - everything
+                // carried goes to storage instead of to the gone target.
+                bool targetGone = fixedDestination && FixedTargetGone();
+                if (targetGone)
+                {
+                    NoteFixedTargetGone("on the way to deliver");
+                }
+
                 Thing next = carried[0];
                 LocalTargetInfo dest;
 
-                bool toFixed = fixedDestination && !toStorage.Contains(next);
+                bool toFixed = fixedDestination && !targetGone && !toStorage.Contains(next);
                 if (toFixed)
                 {
                     dest = fixedTarget;
@@ -1391,14 +1422,72 @@ namespace DoNotBeLazy.Jobs
             Logger.Message($"{pawn.LabelShort}: {reason} - dropped {labelBeforeDrop} near itself");
         }
 
-        // Section 23, item 6. A stack the vehicle will not take (no longer
-        // wanted, or none of it went in) stays in `carried` but is marked
-        // for storage: `deliver` then finds it a storage destination like a
-        // storage-mode trip, so the pawn does not carry it on into the next
-        // trip. With no storage it is dropped near the pawn (DropAndSkip).
+        // Section 70. True when this is a fixed-destination trip and its
+        // destination (transport pod, vehicle) is destroyed, despawned or on
+        // another map. A launched pod is Destroyed by CompLaunchable.TryLaunch.
+        private bool FixedTargetGone()
+        {
+            Thing target = fixedTarget.Thing;
+            return job != null && job.haulMode == HaulMode.ToContainer && target != null
+                && (target.Destroyed || !target.Spawned || target.Map != pawn.Map);
+        }
+
+        // Section 70. Once per job: everything carried goes to storage, the
+        // pawn's queued jobs for the gone target are dropped, and the order
+        // ends when this job has (EndOrderWhenJobEnds, as the gather loop's
+        // fault path does). One line.
+        private void NoteFixedTargetGone(string where)
+        {
+            if (fixedTargetGoneNoted)
+            {
+                return;
+            }
+            fixedTargetGoneNoted = true;
+            Thing gone = fixedTarget.Thing;
+            toStorage.UnionWith(carried);
+            int dropped = DropQueuedJobsFor(pawn, gone);
+            string label = gone?.LabelShort ?? "the target";
+            Logger.Always($"{Logger.Who(pawn)}: {label} left the map ({where}) - taking {carried.Count} carried stack(s) to storage, dropped {dropped} queued job(s) for it, ending the trip");
+            pawn.Map?.GetComponent<SweepManager>()?.EndOrderWhenJobEnds(pawn, job, $"target launched/left the map ({label})");
+        }
+
+        // Section 70, called by SweepManager.TryEndGoneTargetOrder from its
+        // 60-tick pass. Sends the running trip straight to `deliver`, which
+        // routes every carried stack to storage. Our cargo in the hands is
+        // put back in the pack first so `deliver` keeps track of it. Returns
+        // false when there is nothing to do (target still there, or already
+        // handled).
+        internal bool AbandonGoneFixedTarget()
+        {
+            if (ended || fixedTargetGoneNoted || deliverToil == null || !FixedTargetGone())
+            {
+                return false;
+            }
+
+            NoteFixedTargetGone("seen by the order's 60-tick check");
+
+            Thing inHands = pawn.carryTracker?.CarriedThing;
+            CompDnblCargo comp = CargoComp;
+            if (inHands != null && comp != null && comp.IsCarrying(inHands) && pawn.inventory != null)
+            {
+                pawn.carryTracker.innerContainer.TryTransferToContainer(inHands, pawn.inventory.innerContainer, inHands.stackCount, false);
+                if (pawn.inventory.innerContainer.Contains(inHands))
+                {
+                    if (!carried.Contains(inHands))
+                    {
+                        carried.Add(inHands);
+                    }
+                    toStorage.Add(inHands);
+                }
+            }
+
+            JumpToToil(deliverToil);
+            return true;
+        }
+
         // Section 39 item A. Removes the pawn's queued jobs aimed at the
         // target (as A or B). Returns how many were removed.
-        private static int DropQueuedJobsFor(Pawn pawn, Thing target)
+        internal static int DropQueuedJobsFor(Pawn pawn, Thing target)
         {
             int removed = 0;
             if (pawn.jobs?.jobQueue == null)
@@ -1414,6 +1503,11 @@ namespace DoNotBeLazy.Jobs
             return removed;
         }
 
+        // Section 23, item 6. A stack the vehicle will not take (no longer
+        // wanted, or none of it went in) stays in `carried` but is marked
+        // for storage: `deliver` then finds it a storage destination like a
+        // storage-mode trip, so the pawn does not carry it on into the next
+        // trip. With no storage it is dropped near the pawn (DropAndSkip).
         private void SendToStorage(Thing thing, string reason)
         {
             toStorage.Add(thing);
@@ -1604,6 +1698,17 @@ namespace DoNotBeLazy.Jobs
                 suppressNote = $"; delivered nothing - suppressing a same-target stuffing job for {ExternalEndingSuppressionTicks} ticks";
             }
 
+            // Section 70 review: vanilla's pather or carry-to-container check
+            // usually fails the trip within a tick of the launch, before the
+            // 60-tick check sees it. Mark the order to end with this job (the
+            // EndCurrentJob postfix runs after this finish action) and drop
+            // the queued jobs for the gone target before the next job starts.
+            bool targetGone = FixedTargetGone();
+            if (targetGone && !fixedTargetGoneNoted && pawn.Spawned)
+            {
+                NoteFixedTargetGone("the trip failed on the way");
+            }
+
             if (carried.Count == 0)
             {
                 if (suppressNote.Length > 0)
@@ -1634,7 +1739,12 @@ namespace DoNotBeLazy.Jobs
             // to deliver; KeptCargo guarantees it still leaves the pack - sent to
             // storage after KeptCargo.DeliverAfterTicks, dropped after
             // KeptCargo.DropAfterTicks. Other endings drop at once as before.
-            bool keepForNextJob = (condition == JobCondition.InterruptForced || condition == JobCondition.InterruptOptional)
+            // Section 70 (2026-12-18): a trip whose pod/vehicle left the map
+            // fails on vanilla's own checks (pather, carry-to-container) before
+            // any toil of ours can redirect it. That is not a reason to drop the
+            // cargo on the floor either: it is kept the same way, and our cargo
+            // in the hands goes back into the pack first.
+            bool keepForNextJob = (condition == JobCondition.InterruptForced || condition == JobCondition.InterruptOptional || targetGone)
                 && pawn.Spawned && !pawn.Dead && !pawn.Downed;
             int dropped = 0;
             int kept = 0;
@@ -1644,6 +1754,12 @@ namespace DoNotBeLazy.Jobs
                 int stackBeforeDrop = thing.stackCount;
                 bool inInventory = pawn.inventory != null && pawn.inventory.innerContainer.Contains(thing);
                 bool inHands = pawn.carryTracker != null && pawn.carryTracker.innerContainer.Contains(thing);
+                if (keepForNextJob && targetGone && inHands && pawn.inventory != null)
+                {
+                    pawn.carryTracker.innerContainer.TryTransferToContainer(thing, pawn.inventory.innerContainer, thing.stackCount, false);
+                    inInventory = pawn.inventory.innerContainer.Contains(thing);
+                    inHands = !inInventory && pawn.carryTracker.innerContainer.Contains(thing);
+                }
                 if (keepForNextJob && inInventory)
                 {
                     keptForLater++;

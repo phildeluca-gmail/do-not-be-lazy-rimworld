@@ -125,7 +125,7 @@ namespace DoNotBeLazy.Patches
             }
 
             pawnExceptionLogExpiry[pawn] = now + PawnExceptionQuietTicks;
-            Logger.Warning($"{pawn.LabelShort}: exception in {where} while building the float menu - {pawn.LabelShort} excluded from this option, rest of the group still considered: {ex}");
+            Logger.Warning($"{Logger.Who(pawn)}: exception in {where} while building the float menu - {pawn.LabelShort} excluded from this option, rest of the group still considered: {ex}");
         }
 
         // 1 pawn selected
@@ -613,7 +613,7 @@ namespace DoNotBeLazy.Patches
                         }
                         catch (Exception ex)
                         {
-                            Logger.Warning($"{p.LabelShort}: exception issuing the move-here order - {p.LabelShort} skipped, rest of the group still tried: {ex}");
+                            Logger.Warning($"{Logger.Who(p)}: exception issuing the move-here order - {p.LabelShort} skipped, rest of the group still tried: {ex}");
                         }
                     }
                 },
@@ -1178,7 +1178,7 @@ namespace DoNotBeLazy.Patches
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warning($"{pawn.LabelShort}: exception starting the consume job on {thing.LabelShort} - {pawn.LabelShort} skipped, rest of the group still tried: {ex}");
+                    Logger.Warning($"{Logger.Who(pawn)}: exception starting the consume job on {thing.LabelShort} - {pawn.LabelShort} skipped, rest of the group still tried: {ex}");
                 }
             }
         }
@@ -1681,7 +1681,7 @@ namespace DoNotBeLazy.Patches
                 }
                 foreach (Thing thing in thingsHere)
                 {
-                    if (req.Accepts(thing))
+                    if (req.Accepts(thing) && NeedsRepairWork(def, thing))
                     {
                         return true;
                     }
@@ -1694,6 +1694,35 @@ namespace DoNotBeLazy.Patches
             }
 
             return false;
+        }
+
+        // Repair and FixBrokenDownBuilding both request every Building, so
+        // req.Accepts alone put "Repair damaged things" on an undamaged bed.
+        // Pawn-independent parts of the vanilla checks only: both need a
+        // Building whose def.building.repairable is set; Repair
+        // (RepairUtility.PawnCanRepairEver/Now) also needs useHitPoints and
+        // HitPoints below MaxHitPoints, Fix needs IsBrokenDown() (the
+        // CompBreakdownable's BrokenDown). Faction, home area, reservation
+        // and components are pawn-side and left to HasJobOnThing. Any
+        // other def passes through. Architecture section 68.
+        private static bool NeedsRepairWork(WorkGiverDef def, Thing thing)
+        {
+            WorkGiver worker = def.Worker;
+            bool repairWork = worker is WorkGiver_Repair;
+            bool fixWork = worker is WorkGiver_FixBrokenDownBuilding;
+            if (!repairWork && !fixWork)
+            {
+                return true;
+            }
+            if (!(thing is Building building) || building.def.building == null || !building.def.building.repairable)
+            {
+                return false;
+            }
+            if (repairWork)
+            {
+                return thing.def.useHitPoints && thing.HitPoints < thing.MaxHitPoints;
+            }
+            return thing.IsBrokenDown();
         }
 
         // Does this haul def want this thing? Stands in for the thing

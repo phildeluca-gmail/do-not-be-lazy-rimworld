@@ -97,7 +97,7 @@ namespace DoNotBeLazy.Components
             }
 
             gameComponentTickExceptionLogExpiry[pawn] = now + GameComponentTickExceptionQuietTicks;
-            Logger.Warning($"{pawn.LabelShort}: exception during this pawn's need check - skipping {pawn.LabelShort} this tick and continuing with the rest of the pass: {ex}");
+            Logger.Warning($"{Logger.Who(pawn)}: exception during this pawn's need check - skipping {pawn.LabelShort} this tick and continuing with the rest of the pass: {ex}");
         }
 
         public override void GameComponentTick()

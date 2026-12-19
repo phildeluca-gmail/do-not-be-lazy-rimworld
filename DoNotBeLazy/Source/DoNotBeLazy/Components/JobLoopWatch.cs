@@ -180,6 +180,111 @@ namespace DoNotBeLazy.Components
                 target = job.targetA,
                 condition = condition
             });
+
+            if (condition == JobCondition.Incompletable && job.def == JobDefOf.DoBill)
+            {
+                try
+                {
+                    NoteDoBillIncompletable(pawn, job);
+                }
+                catch (System.Exception ex)
+                {
+                    Logger.Warning($"DOBILL-INCOMPLETABLE diagnosis failed for {Logger.Who(pawn)}: {ex.Message}");
+                }
+            }
+        }
+
+        // Section 72 (2026-12-18, Q201.2-A). M Tranca looped on a bench:
+        // vanilla gave DoBill, it ended Incompletable within a tick, again
+        // every ~150 ticks, cause unknown. Read here, in the EndCurrentJob
+        // prefix, so the checks show the state at the moment of the ending.
+        // Pure diagnostic. Once per pawn and bench per DoBillLogEvery ticks,
+        // with how many endings the line stands for.
+        private const int DoBillLogEvery = 2500;
+
+        private struct DoBillSeen
+        {
+            public int lastLogTick;
+            public int suppressed;
+        }
+
+        private static readonly Dictionary<string, DoBillSeen> doBillSeen = new Dictionary<string, DoBillSeen>();
+        private static Game doBillGame;
+
+        private static void NoteDoBillIncompletable(Pawn pawn, Job job)
+        {
+            if (doBillGame != Current.Game)
+            {
+                doBillSeen.Clear();
+                doBillGame = Current.Game;
+            }
+
+            Thing bench = job.targetA.Thing;
+            int now = Find.TickManager.TicksGame;
+            string key = pawn.ThingID + "|" + (bench != null ? bench.ThingID : "none");
+            doBillSeen.TryGetValue(key, out DoBillSeen seen);
+            if (seen.lastLogTick != 0 && now - seen.lastLogTick < DoBillLogEvery)
+            {
+                seen.suppressed++;
+                doBillSeen[key] = seen;
+                return;
+            }
+
+            int repeats = seen.suppressed;
+            doBillSeen[key] = new DoBillSeen { lastLogTick = now, suppressed = 0 };
+            if (doBillSeen.Count > 256)
+            {
+                doBillSeen.Clear();
+                doBillSeen[key] = new DoBillSeen { lastLogTick = now, suppressed = 0 };
+            }
+
+            Bill bill = job.bill;
+            string billText = bill == null
+                ? "none"
+                : $"'{bill.Label}' recipe {bill.recipe?.defName ?? "null"} loadID {bill.GetUniqueLoadID()}";
+
+            System.Text.StringBuilder why = new System.Text.StringBuilder();
+            if (bench == null)
+            {
+                why.Append("bench null; ");
+            }
+            else
+            {
+                why.Append($"bench spawned {bench.Spawned}, destroyed {bench.Destroyed}; ");
+                if (bench.Spawned)
+                {
+                    why.Append($"burning {bench.IsBurning()}; forbidden for pawn {bench.IsForbidden(pawn)}; ");
+                }
+            }
+
+            if (bill != null)
+            {
+                why.Append($"bill deleted {bill.deleted}, DeletedOrDereferenced {bill.DeletedOrDereferenced}, suspended {bill.suspended}; ");
+            }
+
+            if (bench is IBillGiver giver)
+            {
+                bool usable = giver.CurrentlyUsableForBills();
+                why.Append($"CurrentlyUsableForBills {usable}, UsableForBillsAfterFueling {giver.UsableForBillsAfterFueling()}");
+                if (!usable)
+                {
+                    CompPowerTrader power = bench.TryGetComp<CompPowerTrader>();
+                    CompBreakdownable breakdown = bench.TryGetComp<CompBreakdownable>();
+                    CompRefuelable fuel = bench.TryGetComp<CompRefuelable>();
+                    why.Append(" (not usable:");
+                    if (power != null) why.Append($" power on {power.PowerOn};");
+                    if (breakdown != null) why.Append($" broken down {breakdown.BrokenDown};");
+                    if (fuel != null) why.Append($" has fuel {fuel.HasFuel};");
+                    why.Append(")");
+                }
+            }
+            else
+            {
+                why.Append("bench is not an IBillGiver");
+            }
+
+            string repeatText = repeats > 0 ? $", {repeats} more ending(s) since the last line" : "";
+            Logger.Always($"DOBILL-INCOMPLETABLE {pawn.LabelShort} ({MapNameOf(pawn.Map)}): DoBill ended Incompletable at {(bench != null ? DescribeThing(bench) : "no bench")}, bill {billText}; {why}{repeatText}");
         }
 
         // True when the most recent END entry on this same thing (entries for
@@ -394,7 +499,7 @@ namespace DoNotBeLazy.Components
 
             // ONE line, on the transition only. A line per repeat would be
             // thousands - the exact defect this whole class exists to find.
-            Logger.Warning($"job loop: {pawn.LabelShort} took {DescribeThing(target)} {s.count} times " +
+            Logger.Warning($"job loop: {Logger.Who(pawn)} took {DescribeThing(target)} {s.count} times " +
                 $"over {now - s.firstTick} ticks (each restart within {WindowTicks} ticks of the last), from {giver} ({AssemblyNameOf(jobGiver)}). " +
                 "Select any colonist and use \"Find job loop\" to jump to it.");
 
@@ -405,12 +510,12 @@ namespace DoNotBeLazy.Components
             try
             {
                 string owners = DescribeOwners(target);
-                Logger.Warning($"job loop detail: {pawn.LabelShort}" + (owners != null ? $", {owners}" : "")
+                Logger.Warning($"job loop detail: {Logger.Who(pawn)}" + (owners != null ? $", {owners}" : "")
                     + $". Recent jobs: {DescribeHistory(pawn, now)}");
             }
             catch (System.Exception ex)
             {
-                Logger.Warning($"job loop detail: {pawn.LabelShort}: could not be built ({ex.GetType().Name}: {ex.Message})");
+                Logger.Warning($"job loop detail: {Logger.Who(pawn)}: could not be built ({ex.GetType().Name}: {ex.Message})");
             }
         }
 
