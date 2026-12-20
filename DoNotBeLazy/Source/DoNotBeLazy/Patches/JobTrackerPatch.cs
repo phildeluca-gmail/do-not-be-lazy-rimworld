@@ -63,6 +63,17 @@ namespace DoNotBeLazy.Patches
             // 2026-11-18 logging standard: what a DoBill job was (bill, counts,
             // ingredient, product), read before the job is pooled.
             public string benchInfo;
+            // 2026-12-19, section 74 review: is this the live job the order
+            // handed out, its load id and its def. The Postfix cannot ask:
+            // the job is pooled by then and vanilla's replacement job is
+            // normally the SAME object (the pool is last in, first out).
+            public bool wasOrderJob;
+            public int loadID;
+            public JobDef def;
+            // 2026-12-19, section 75: what the order's job was and why it
+            // ended, and set when another pawn made it pointless.
+            public string endDetail;
+            public string supersededBy;
         }
 
         [HarmonyPriority(Priority.First)]
@@ -82,8 +93,15 @@ namespace DoNotBeLazy.Patches
                 job = cur,
                 playerInterruptedForced = cur != null && cur.playerInterruptedForced,
                 automaticResponse = holdsOrder ? SweepManager.AutomaticResponseName(cur) : null,
-                benchInfo = holdsOrder ? SweepManager.BenchJobInfo(cur) : null
+                benchInfo = holdsOrder ? SweepManager.BenchJobInfo(cur) : null,
+                wasOrderJob = holdsOrder && manager.IsLiveOrderJob(holder, cur),
+                loadID = cur != null ? cur.loadID : -1,
+                def = cur?.def
             };
+            if (__state.wasOrderJob && condition != JobCondition.Succeeded && !SweepManager.IsBeingAssigned(holder))
+            {
+                __state.endDetail = SweepManager.DescribeOrderJobEnd(holder, cur, __instance.curDriver, condition, out __state.supersededBy);
+            }
         }
 
         public static void Postfix(JobCondition condition, Pawn ___pawn, EndedJobState __state)
@@ -140,10 +158,11 @@ namespace DoNotBeLazy.Patches
             if (SweepManager.IsBeingAssigned(pawn))
             {
                 sweepManager.Notify_JobEndDiscarded(pawn, endedJob, condition);
+                sweepManager.NoteEndedDuringHandOut(pawn, __state.loadID, condition);
                 return;
             }
 
-            sweepManager.Notify_JobEnded(pawn, condition, endedJob, __state.playerInterruptedForced, __state.automaticResponse);
+            sweepManager.Notify_JobEnded(pawn, condition, endedJob, __state.playerInterruptedForced, __state.automaticResponse, __state.wasOrderJob, __state.loadID, __state.def, __state.endDetail, __state.supersededBy);
             if (__state.benchInfo != null) sweepManager.LogBenchJobEnd(pawn, condition, __state.benchInfo);
         }
     }

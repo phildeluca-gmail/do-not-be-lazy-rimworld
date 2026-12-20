@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using DoNotBeLazy.Components;
 using DoNotBeLazy.Core;
 using HarmonyLib;
 using RimWorld;
@@ -38,14 +39,19 @@ namespace DoNotBeLazy.Patches
                 CountResumable(table, out int resumable, out int suspended, out int waiting);
 
                 // Tab coordinates: 420 wide, paste icon at x 372, add-bill button x 10..160.
-                Rect rect = new Rect(420f - 48f - 156f, 10f, 150f, 29f);
+                // Section 73: the "Always use" checkbox takes the width its text needs from
+                // x 166; this button has the rest up to x 366, with a shorter label if needed.
+                Text.Font = GameFont.Small;
+                float left = DrawAlwaysUse(table) + 4f;
+                Rect rect = new Rect(left, 10f, 420f - 48f - 6f - left, 29f);
+                string label = Text.CalcSize("Resume all bills").x + 6f <= rect.width ? "Resume all bills" : "Resume all";
                 string tip = resumable > 0
                     ? $"Resume {resumable} paused bill(s) on this table."
                     : waiting > 0
                         ? "No bill can be resumed: the paused bills have reached their target count and resume by themselves when stock falls."
                         : "No bill on this table is paused.";
                 TooltipHandler.TipRegion(rect, tip);
-                if (Widgets.ButtonText(rect, "Resume all bills", true, true, resumable > 0))
+                if (Widgets.ButtonText(rect, label, true, true, resumable > 0))
                 {
                     int resumedSuspended = 0;
                     int resumedPaused = 0;
@@ -71,6 +77,29 @@ namespace DoNotBeLazy.Patches
             {
                 DoNotBeLazy.Core.Logger.Warning($"Resume all bills button failed: {ex}");
             }
+        }
+
+        // Section 73 (207.5-B): flags the bench "always use". The flag lives on the map's
+        // SweepManager; ticking it checks the bench at once. Returns the right edge used.
+        private static float DrawAlwaysUse(Building_WorkTable table)
+        {
+            SweepManager sweeps = table.Map?.GetComponent<SweepManager>();
+            if (sweeps == null)
+            {
+                return 212f; // the button's old place and width
+            }
+
+            bool on = sweeps.IsAlwaysUse(table);
+            bool was = on;
+            // CheckboxLabeled draws the text, a 10 px gap, then the 24 px box
+            Rect box = new Rect(166f, 10f, Text.CalcSize("Always use").x + 34f, 29f);
+            Widgets.CheckboxLabeled(box, "Always use", ref on, false, null, null, true);
+            TooltipHandler.TipRegion(box, "Keep a worker on this bench until its bills are done. Picks the best free colonist or slave who is not on another * order; if the worker eats or sleeps the bench waits for them.");
+            if (on != was)
+            {
+                sweeps.SetAlwaysUse(table, on);
+            }
+            return box.xMax;
         }
 
         // Same test as Bill_Production.CanUnpause (private).

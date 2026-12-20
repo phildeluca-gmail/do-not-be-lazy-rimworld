@@ -60,6 +60,12 @@ namespace DoNotBeLazy.Components
         // would otherwise hand out the same preparatory job forever.
         public HashSet<LocalTargetInfo> Requeued { get; } = new HashSet<LocalTargetInfo>();
 
+        // Targets put back in the pool after another pawn took them
+        // (section 74). That pawn normally finishes them, so a put-back
+        // target that answers "no job" is checked for being done - see
+        // SweepManager.PutBackWorkDone. Not saved, like the pool.
+        public HashSet<LocalTargetInfo> PutBackAfterLoss { get; } = new HashSet<LocalTargetInfo>();
+
         // How many times each target has been handed out and come straight
         // back as a recoverable failure. Added 2026-09-07.
         //
@@ -168,7 +174,7 @@ namespace DoNotBeLazy.Components
     // Since 2026-10-12 (architecture section 26) open orders are saved and
     // restored on load: see ExposeData / FinalizeInit below. Before that
     // sweeps were cleared on load.
-    public class SweepManager : MapComponent
+    public partial class SweepManager : MapComponent
     {
         private const int StateCheckIntervalTicks = 60;
 
@@ -909,6 +915,8 @@ namespace DoNotBeLazy.Components
                 loadedOrders = null;
                 loadedPawns = null;
             }
+
+            ExposeAlwaysUse();
         }
 
         private void BuildSaveRows(List<SavedOrder> orders, List<SavedPawn> rows)
@@ -1818,7 +1826,13 @@ namespace DoNotBeLazy.Components
             if (took)
             {
                 giveJobThrowStreak.Remove(pawn);
-                NoteModIssued(job);
+                // Section 74 review: a job that ended while it was being
+                // started is pooled, and vanilla's replacement is normally
+                // the same object under a new id. Never mark that one ours.
+                if (job.loadID == givenLoadID)
+                {
+                    NoteModIssued(job);
+                }
             }
 
             if (forcedKind != null)
@@ -2039,6 +2053,9 @@ namespace DoNotBeLazy.Components
             // Q180.1-A: before the early return - the order has just ended, so
             // activeSweeps may well be empty. Does nothing unless a watch is open.
             PollNextJobAfterOrder();
+
+            // Section 73: flagged benches only; returns at once when none is flagged.
+            PollAlwaysUse();
 
             if (activeSweeps.Count == 0 || Find.TickManager.TicksGame % StateCheckIntervalTicks != 0)
             {
@@ -2986,7 +3003,7 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
-            if (HoldRetryForVanillaRest(pawn, order))
+            if (HoldRetryForVanillaRest(pawn, order) || PlayerJobWaiting(pawn))
             {
                 return;
             }
@@ -3043,7 +3060,7 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
-            if (HoldRetryForVanillaRest(pawn, order))
+            if (HoldRetryForVanillaRest(pawn, order) || PlayerJobWaiting(pawn))
             {
                 return;
             }
@@ -3457,21 +3474,21 @@ namespace DoNotBeLazy.Components
         // condition and what the code can see of the target at that moment.
         // Bounded by the order itself - eight failures in a row end it, and
         // a success resets the count - so this is per event, not per target
-        // evaluated. endedJob is usually already pooled here, so the target
-        // comes from lastAssignedTarget.
-        private void LogJobFailure(Pawn pawn, SweepOrder order, JobCondition condition, Job endedJob)
+        // evaluated. The job is already pooled here, so its def is the one read
+        // in JobTrackerPatch's Prefix and the target is lastAssignedTarget.
+        private void LogJobFailure(Pawn pawn, SweepOrder order, JobCondition condition, JobDef endedDef, string endDetail = null)
         {
             try
             {
                 string id = OrderIdFor(pawn);
                 if (!lastAssignedTarget.TryGetValue(pawn, out LocalTargetInfo target))
                 {
-                    Logger.Order($"ORDER {id} job failed ({condition}): {pawn.LabelShort} {DescribeJob(endedJob)} on {order.WorkGiverDef.defName} - no pooled target was recorded for it");
+                    Logger.Order($"ORDER {id} job failed ({condition}): {pawn.LabelShort} {endedDef?.defName} on {order.WorkGiverDef.defName} - no pooled target was recorded for it" + (endDetail != null ? "; " + endDetail : ""));
                     return;
                 }
 
                 consecutiveFailures.TryGetValue(pawn, out int soFar);
-                Logger.Order($"ORDER {id} job failed ({condition}): {pawn.LabelShort} {DescribeJob(endedJob)} on {order.WorkGiverDef.defName}, target {target} - {DescribeTargetState(pawn, target)}; failure {soFar + 1} of {MaxConsecutiveFailures} in a row");
+                Logger.Order($"ORDER {id} job failed ({condition}): {pawn.LabelShort} {endedDef?.defName} on {order.WorkGiverDef.defName}, target {target} - {DescribeTargetState(pawn, target)}; failure {soFar + 1} of {MaxConsecutiveFailures} in a row" + (endDetail != null ? "; " + endDetail : ""));
             }
             catch (Exception ex)
             {
@@ -3945,6 +3962,9 @@ namespace DoNotBeLazy.Components
                     WatchNextJobAfterOrder(pawn, watchId, reason);
                 }
 
+                // Section 73: a flagged bench may have lost its worker (outside the locked region below)
+                NoteAlwaysUseOrderEnd(pawn, ending, reason);
+
                 // LOCKED (dnbl H2) - passed 5x in play 2026-10-05; do not change without the user's explicit order.
                 if (orderIds.TryGetValue(pawn, out string endedId))
                 {
@@ -3967,6 +3987,7 @@ namespace DoNotBeLazy.Components
             consecutiveFailures.Remove(pawn);
             ClearUncountedState(pawn);
             lastAssignedTarget.Remove(pawn);
+            ClearLossState(pawn);
             workstationRetryAt.Remove(pawn);
             areaRetryAt.Remove(pawn);
             areaRetries.Remove(pawn);
@@ -4152,6 +4173,7 @@ namespace DoNotBeLazy.Components
             areaRetryAt.Remove(pawn);
             areaRetries.Remove(pawn);
             consecutiveFailures.Remove(pawn);
+            ClearLossState(pawn);
             ClearUncountedState(pawn);
             DiscardHeldSteps(pawn);
             pausedForNeed.Remove(pawn);
@@ -4415,6 +4437,11 @@ namespace DoNotBeLazy.Components
             if (held != null)
             {
                 string invalid = InterruptedJobInvalidReason(pawn, held);
+                if (invalid == null && wasOrderStep
+                    && (!FitDeliveryToOpenRoom(pawn, held) || !ReadyForSharedDelivery(pawn, held, false)))
+                {
+                    invalid = "other pawns are bringing what it was for"; // section 75
+                }
                 if (invalid != null)
                 {
                     Logger.Message($"{pawn.LabelShort}: the paused job {DescribeJob(held)} is not given back - {invalid}; the order takes its next task");
@@ -4426,6 +4453,7 @@ namespace DoNotBeLazy.Components
                     if (wasOrderStep)
                     {
                         ourJob[pawn] = held;
+                        NoteGivenBackJob(pawn, held);
                     }
 
                     if (GiveJob(pawn, held, false, null))
@@ -7415,7 +7443,8 @@ namespace DoNotBeLazy.Components
         // EndCurrentJob pools the job and Job.Clear() wipes the flag - the
         // endedJob.playerInterruptedForced read below was always false by the
         // time it got here (fixed 2026-10-02, section 22).
-        public void Notify_JobEnded(Pawn pawn, JobCondition condition, Job endedJob = null, bool playerInterruptedForced = false, string automaticResponse = null)
+        public void Notify_JobEnded(Pawn pawn, JobCondition condition, Job endedJob = null, bool playerInterruptedForced = false, string automaticResponse = null,
+            bool wasOrderJob = false, int endedLoadID = -1, JobDef endedDef = null, string endDetail = null, string supersededBy = null)
         {
             if (!activeSweeps.TryGetValue(pawn, out SweepOrder order))
             {
@@ -7656,7 +7685,18 @@ namespace DoNotBeLazy.Components
             // non-sweep Succeeded ending with an empty queue is allowed
             // through.
             ourJob.TryGetValue(pawn, out Job mine);
-            bool isOurJob = endedJob != null && ReferenceEquals(endedJob, mine);
+            // Section 74 review, 2026-12-19: asked in JobTrackerPatch's Prefix.
+            // Was ReferenceEquals(endedJob, mine) here, which is also true for
+            // a vanilla job that reuses the pooled object.
+            bool isOurJob = endedJob != null && wasOrderJob;
+
+            // A nested job end inside this same EndCurrentJob has already put
+            // the pawn on the order's next job: nothing is left to do.
+            Job onNow = pawn.jobs?.curJob;
+            if (isOurJob && onNow != null && onNow.loadID != endedLoadID && IsLiveOrderJob(pawn, onNow))
+            {
+                return;
+            }
             if (endedJob != null && !isOurJob)
             {
                 bool queueHasWork = pawn.jobs?.jobQueue != null && pawn.jobs.jobQueue.Count > 0;
@@ -7719,6 +7759,7 @@ namespace DoNotBeLazy.Components
             if (condition == JobCondition.Succeeded)
             {
                 consecutiveFailures.Remove(pawn);
+                lossStreak.Remove(pawn);
                 AssignNextTask(pawn, order);
                 return;
             }
@@ -7793,16 +7834,51 @@ namespace DoNotBeLazy.Components
                     ? pooled
                     : endedJob?.targetA ?? LocalTargetInfo.Invalid;
 
+            // Section 74 (2026-12-19). A foreign job never reaches this point
+            // (the gate above returned). A meal, sleep or recreation job this
+            // mod gave for a need is recorded in ourJob too, but is not the
+            // order's work: its ending is no failure of the order. The 60-tick
+            // poll takes the pawn back.
+            if (!IsOrderWorkJobEnd(pawn, endedLoadID, endedDef))
+            {
+                LogNonSweepJobEnded(pawn, endedJob, condition);
+                return;
+            }
+
+            // A target another pawn took, or one that left the map or is in
+            // this pawn's pack: not a strike. Retarget, and back off when it
+            // keeps happening. Real failures (Incompletable and the like) stay
+            // on the counted path below.
+            // Section 75: so is a delivery another pawn made pointless.
+            if (condition == JobCondition.InterruptForced || supersededBy != null
+                || (lastAssignedTarget.TryGetValue(pawn, out LocalTargetInfo maybeGone) && PooledTargetGone(pawn, maybeGone)))
+            {
+                HandleTargetLoss(pawn, order, condition, endedDef, endDetail);
+                return;
+            }
+
             // Q180.1-A (2026-12-12): one line per failed job, before
             // NoteTargetFailure clears the target. See LogJobFailure.
-            LogJobFailure(pawn, order, condition, endedJob);
+            LogJobFailure(pawn, order, condition, endedDef, endDetail);
 
             NoteTargetFailure(pawn, order, condition);
 
             consecutiveFailures.TryGetValue(pawn, out int failures);
             failures++;
+            if (failures == 1)
+            {
+                failureRunStart[pawn] = Find.TickManager.TicksGame;
+            }
+
             if (failures >= MaxConsecutiveFailures)
             {
+                // Section 74 review: the targets that failed are dropped for
+                // this pawn and it goes on with the rest.
+                if (SetAsideFailedTargets(pawn, order, condition, failures))
+                {
+                    return;
+                }
+
                 RemoveSweep(pawn, condition == JobCondition.InterruptForced
                     ? $"{failures} sweep tasks in a row had their target taken by another job"
                     : $"{failures} sweep tasks failed in a row ({condition})");
@@ -8564,6 +8640,10 @@ namespace DoNotBeLazy.Components
             // FIFTH time. Counted by reason, reported once.
             var refusalCounts = new Dictionary<string, int>();
 
+            // Section 75: why pooled targets answered null this call
+            var noJobReasons = new NoJobReasons();
+            bool deliveryOrder = IsConstructionDelivery(scanner);
+
             while (true)
             {
                 // was: RemoveAt(i) up here, before asking for a job, so a
@@ -8625,12 +8705,32 @@ namespace DoNotBeLazy.Components
                     continue;
                 }
 
+                // Section 74: a target this pawn just lost to another pawn is
+                // not offered to it again for LostTargetQuietTicks.
+                if (IsRecentlyLost(pawn, target, Find.TickManager.TicksGame))
+                {
+                    refusalCounts.TryGetValue("lost to another pawn a moment ago", out int seenLost);
+                    refusalCounts["lost to another pawn a moment ago"] = seenLost + 1;
+                    refused.Add(target);
+                    continue;
+                }
+
                 string refusal = TargetRefusalReason(pawn, target, scanner, firefighting);
                 if (refusal != null)
                 {
                     // counted, NOT logged per target - see refusalCounts
                     refusalCounts.TryGetValue(refusal, out int seen);
                     refusalCounts[refusal] = seen + 1;
+                    refused.Add(target);
+                    continue;
+                }
+
+                // Section 75: everything it lacks is on its way. Asked before
+                // the WorkGiver, whose forced answer ignores those pawns.
+                if (deliveryOrder && target.HasThing && FullySuppliedByOthers(pawn, target.Thing))
+                {
+                    refusalCounts.TryGetValue(SuppliedByOthers, out int seenSupplied);
+                    refusalCounts[SuppliedByOthers] = seenSupplied + 1;
                     refused.Add(target);
                     continue;
                 }
@@ -8644,14 +8744,45 @@ namespace DoNotBeLazy.Components
                 // Section 58: the vanilla construct workers say why they gave
                 // no job (missing materials, reserved by, no path) only in
                 // this static, so clear it first and keep the last one.
-                if (buildOrder)
-                {
-                    JobFailReason.Clear();
-                }
+                // Every order since section 75: hauling says "no empty place".
+                JobFailReason.Clear();
 
-                Job job = target.HasThing ? scanner.JobOnThing(pawn, target.Thing, true) : scanner.JobOnCell(pawn, target.Cell, true);
+                // Section 75 review: a forced answer asks for the whole
+                // amount, so with part of it on its way and little left in
+                // stock it finds "no material" and stops there. Unforced
+                // counts what is on its way. Asked first: the game keeps the
+                // stock answer per material for the whole tick.
+                Job job = deliveryOrder && target.HasThing && SomeMaterialOnTheWay(pawn, target.Thing)
+                    ? scanner.JobOnThing(pawn, target.Thing, false) : null;
                 if (job == null)
                 {
+                    JobFailReason.Clear();
+                    job = target.HasThing ? scanner.JobOnThing(pawn, target.Thing, true) : scanner.JobOnCell(pawn, target.Cell, true);
+                }
+
+                // Section 75: take only what no other pawn is bringing.
+                if (job != null && target.HasThing)
+                {
+                    job = DeliveryJobWithRoom(pawn, scanner, target.Thing, job, out bool supplied);
+                    if (supplied)
+                    {
+                        refusalCounts.TryGetValue(SuppliedByOthers, out int seenSupplied);
+                        refusalCounts[SuppliedByOthers] = seenSupplied + 1;
+                        refused.Add(target);
+                        continue;
+                    }
+                }
+
+                if (job == null)
+                {
+                    // Section 74: the pawn that took this target finished it
+                    if (order.PutBackAfterLoss.Contains(target) && PutBackWorkDone(target))
+                    {
+                        order.PutBackAfterLoss.Remove(target);
+                        order.SharedPool.RemoveAt(i);
+                        continue;
+                    }
+
                     if (buildOrder && JobFailReason.HaveReason)
                     {
                         buildNoJobReason = JobFailReason.Reason;
@@ -8670,6 +8801,7 @@ namespace DoNotBeLazy.Components
                     // total is reported once, below, where it means
                     // something.
                     noJobCount++;
+                    noJobReasons.Add(target);
                     refused.Add(target);
                     continue;
                 }
@@ -8693,6 +8825,14 @@ namespace DoNotBeLazy.Components
                     refusalCounts["reserved"] = seenReserved + 1;
                     refused.Add(target);
                     continue;
+                }
+
+                // Section 75: this pawn has no job yet and others are on their
+                // way to the same container; look again at the next poll.
+                if (!ReadyForSharedDelivery(pawn, job, appendBehindCurrentJob))
+                {
+                    areaRetryAt[pawn] = Find.TickManager.TicksGame + 1;
+                    return;
                 }
 
                 order.SharedPool.RemoveAt(i);
@@ -8757,6 +8897,7 @@ namespace DoNotBeLazy.Components
 
                 lastAssignedTarget[pawn] = target;
                 ourJob[pawn] = job;
+                NoteWorkJobHandedOut(pawn, job);
                 GiveJob(pawn, job, appendBehindCurrentJob);
 
                 // Added 2026-10-05. Seen 00:43:44 and 00:43:50 on a 12-pawn
@@ -8796,6 +8937,10 @@ namespace DoNotBeLazy.Components
                         Logger.Message($"{pawn.LabelShort}: starting the job on {target} threw - target put back in the {order.WorkGiverDef.defName} pool, asking again in {GiveJobRetryTicks} ticks (throw {streak} of {MaxGiveJobThrowsInARow})");
                     }
                 }
+                else
+                {
+                    RecoverJobLostAtStart(pawn, order, job);
+                }
 
                 return;
             }
@@ -8822,8 +8967,14 @@ namespace DoNotBeLazy.Components
             refusalCounts.TryGetValue("reserved", out int reservedCount);
             areaRetries.TryGetValue(pawn, out int tries);
             tries++;
-            bool poolBusy = order.SharedPool.Count > 0 && (noJobCount > 0 || reservedCount > 0);
-            bool willWait = poolBusy && tries <= MaxAreaRetries;
+            refusalCounts.TryGetValue("lost to another pawn a moment ago", out int lostCount);
+            // Section 74: work reserved by other pawns, or lost to one a
+            // moment ago, clears on its own; it earns the longer wait.
+            // Section 75: so does a frame whose materials are on their way.
+            refusalCounts.TryGetValue(SuppliedByOthers, out int suppliedCount);
+            bool othersHold = reservedCount > 0 || lostCount > 0 || suppliedCount > 0;
+            bool poolBusy = order.SharedPool.Count > 0 && (noJobCount > 0 || othersHold);
+            bool willWait = poolBusy && (tries <= MaxAreaRetries || (othersHold && tries <= MaxReservedRetries));
             if (refusalCounts.Count > 0 && !willWait)
             {
                 Logger.Message($"{pawn.LabelShort}: skipped{RefusalSummary(refusalCounts)} ({order.WorkGiverDef.defName})");
@@ -8888,21 +9039,29 @@ namespace DoNotBeLazy.Components
                     string waitingOn = reservedCount == 0
                         ? $"all {noJobCount} of {order.SharedPool.Count} pooled targets refused"
                         : $"{reservedCount} of {order.SharedPool.Count} pooled targets reserved by others, {noJobCount} refused";
+                    if (suppliedCount > 0)
+                    {
+                        waitingOn += $", {suppliedCount} already being supplied by others";
+                    }
                     string unlogged = order.WaitsNotLogged == 0
                         ? ""
                         : $" (and {order.WaitsNotLogged} more wait{(order.WaitsNotLogged == 1 ? "" : "s")} on this order since the last such line)";
                     Logger.Message($"{pawn.LabelShort}: {waitingOn} ({order.WorkGiverDef.defName}), staying in the sweep, looking again in {AreaRetryTicks} ticks (try {tries})"
                         + unlogged
                         + RefusalSummary(refusalCounts)
-                        + (buildNoJobReason != null ? $"; last refusal: {buildNoJobReason}" : ""));
+                        + (buildNoJobReason != null ? $"; last refusal: {buildNoJobReason}" : "")
+                        + noJobReasons.Describe(pawn));
 
                     order.NextWaitLogTick = now + AreaRetryTicks;
                     order.WaitsNotLogged = 0;
                     return;
                 }
 
-                RemoveSweep(pawn, $"pool still inert after {MaxAreaRetries} tries ({order.SharedPool.Count} targets)"
-                    + (buildNoJobReason != null ? $"; last refusal: {buildNoJobReason}" : ""));
+                RemoveSweep(pawn, (othersHold
+                        ? $"no target could be taken in {tries - 1} waits of {AreaRetryTicks} ticks (about {(tries - 1) * AreaRetryTicks / 2500} in-game hours); of {order.SharedPool.Count} left, {reservedCount + lostCount + suppliedCount} are held or supplied by other pawns"
+                        : $"pool still inert after {tries - 1} tries ({order.SharedPool.Count} targets)")
+                    + (buildNoJobReason != null ? $"; last refusal: {buildNoJobReason}" : "")
+                    + noJobReasons.Describe(pawn));
                 return;
             }
 

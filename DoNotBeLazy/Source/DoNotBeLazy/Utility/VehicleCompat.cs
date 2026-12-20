@@ -602,6 +602,8 @@ namespace DoNotBeLazy.Utility
             var seen = new HashSet<Thing>();
             int stacks = 0, free = 0, reserved = 0, unreachable = 0, forbidden = 0, elsewhere = 0, units = 0;
             float nearestFree = -1f, nearestAny = -1f;
+            var wanted = new List<string>(); // section 75: what is still listed
+            int destroyed = 0, aboard = 0, carried = 0;
 
             foreach (TransferableOneWay entry in pending)
             {
@@ -611,6 +613,11 @@ namespace DoNotBeLazy.Utility
                 }
 
                 units += entry.CountToTransfer;
+                if (wanted.Count < 5)
+                {
+                    wanted.Add($"{entry.things.FirstOrDefault(x => x != null)?.def?.defName ?? "nothing"} x{entry.CountToTransfer}");
+                }
+
                 foreach (Thing t in entry.things)
                 {
                     if (t == null || !seen.Add(t))
@@ -622,6 +629,10 @@ namespace DoNotBeLazy.Utility
                     if (t.Destroyed || !t.Spawned || t.Map != pawn.Map)
                     {
                         elsewhere++; // in a container, a pawn's hands or pack, or off this map
+                        Thing holder = t.SpawnedParentOrMe;
+                        if (t.Destroyed) destroyed++;
+                        else if (holder == vehicle) aboard++;
+                        else if (holder is Pawn) carried++;
                         continue;
                     }
 
@@ -657,6 +668,8 @@ namespace DoNotBeLazy.Utility
             bool vehicleReachable = pawn.CanReach(vehicle, PathEndMode.Touch, Danger.Deadly);
             return $"{units} units pending in {stacks} stacks: {reserved} reserved by others, {unreachable} unreachable, "
                 + $"{forbidden} forbidden, {elsewhere} in containers or off the map, {free} free"
+                + (elsewhere > 0 ? $" (of those off the ground: {aboard} already aboard, {carried} carried by pawns, {destroyed} destroyed)" : "")
+                + (wanted.Count > 0 ? "; still listed: " + string.Join(", ", wanted.ToArray()) : "")
                 + (nearestFree >= 0f ? $" (nearest free {nearestFree:F0} cells)" : nearestAny >= 0f ? $" (nearest of any {nearestAny:F0} cells)" : "")
                 + (vehicleReachable ? "" : "; the vehicle itself is unreachable");
         }
