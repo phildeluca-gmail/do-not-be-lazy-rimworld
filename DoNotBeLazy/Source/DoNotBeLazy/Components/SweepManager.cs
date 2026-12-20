@@ -917,6 +917,7 @@ namespace DoNotBeLazy.Components
             }
 
             ExposeAlwaysUse();
+            ExposeBorrows();
         }
 
         private void BuildSaveRows(List<SavedOrder> orders, List<SavedPawn> rows)
@@ -1087,6 +1088,15 @@ namespace DoNotBeLazy.Components
             catch (Exception ex)
             {
                 Logger.Warning($"Restoring rest interruptions after load threw {ex.GetType().Name}: {ex.Message}");
+            }
+
+            try
+            {
+                RestoreBorrows();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Restoring borrowed workers after load threw {ex.GetType().Name}: {ex.Message}");
             }
 
             try

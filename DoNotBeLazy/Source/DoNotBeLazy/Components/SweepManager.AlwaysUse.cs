@@ -55,6 +55,30 @@ namespace DoNotBeLazy.Components
         // the checked pawn's name), so a line is written only when the reason changes.
         private readonly Dictionary<Thing, Dictionary<Bill, string>> alwaysUseBillReason = new Dictionary<Thing, Dictionary<Bill, string>>();
 
+        // 207.8-A. A maker taken off another * order to finish the unfinished item their
+        // bill is bound to. The old order sits at the front of the pawn's queued orders
+        // (the mod's existing queue, which is saved and loaded), so it starts again by
+        // itself when the bench order ends. The record is saved too (ExposeBorrows).
+        private class Borrow
+        {
+            public Thing Bench;
+            public Bill Bill;
+            public SweepOrder Held;   // null when the pawn had no active order, only queued ones
+            public string HeldId;
+            public bool AfterLoad;    // rebuilt from the save: the held order (if any) is only in the queue
+        }
+        // 207.8-B. Per bill: no new hand-over attempt before this tick after one found nobody.
+        private readonly Dictionary<Bill, int> alwaysUseHandOverBackoff = new Dictionary<Bill, int>();
+        // Last "nobody could take" line per bill, so it is written only when it changes.
+        private readonly Dictionary<Bill, string> alwaysUseHandOverSaid = new Dictionary<Bill, string>();
+        // Borrow records read from the save, turned into alwaysUseBorrowed in FinalizeInit.
+        private List<Pawn> loadedBorrowPawns;
+        private List<Thing> loadedBorrowBenches;
+        private List<Bill> loadedBorrowBills;
+        private readonly Dictionary<Pawn, Borrow> alwaysUseBorrowed = new Dictionary<Pawn, Borrow>();
+        // Not before this tick may the same pawn be taken off an order for the same bench.
+        private readonly Dictionary<Thing, KeyValuePair<Pawn, int>> alwaysUseBorrowNotBefore = new Dictionary<Thing, KeyValuePair<Pawn, int>>();
+
         public bool IsAlwaysUse(Thing bench)
         {
             return bench != null && alwaysUseBenches.Contains(bench);
@@ -125,6 +149,12 @@ namespace DoNotBeLazy.Components
 
         private void PollAlwaysUse()
         {
+            if (alwaysUseBorrowed.Count > 0 && Find.TickManager.TicksGame % 30 == 0)
+            {
+                try { CheckBorrowedWorkers(); }
+                catch (Exception ex) { Logger.Warning($"ALWAYS-USE borrowed-worker check failed: {ex}"); }
+            }
+
             int tick = Find.TickManager.TicksGame % AlwaysUsePollTicks;
             if (alwaysUseBenches.Count == 0 || tick % AlwaysUseSlotTicks != 0)
             {
@@ -278,6 +308,13 @@ namespace DoNotBeLazy.Components
             }
 
             List<Pawn> pool = AlwaysUsePool();
+
+            // 207.8-B: a due bill's unfinished item whose maker cannot work it now goes to the
+            // best-ranked free pawn with the skill (a maker who is free is picked by the normal pick).
+            if (TryHandOverUnfinished(bench, giver, workGivers, pool, trigger))
+            {
+                return;
+            }
             int asked = 0;
             var passedTexts = new List<string>();
             foreach (WorkGiverDef workGiver in workGivers)
@@ -288,6 +325,13 @@ namespace DoNotBeLazy.Components
                 }
                 asked += candidates;
                 passedTexts.Add($"{workGiver.defName}: {passedText}");
+            }
+
+            // 207.8-A: nobody got a job through the normal pick, so no other due bill can be
+            // given to a free pawn. A bill bound to a busy maker's unfinished item may take them.
+            if (TryBorrowBoundMaker(bench, giver, workGivers, pool, trigger))
+            {
+                return;
             }
 
             string passedAll = string.Join("; ", passedTexts.ToArray());
@@ -453,7 +497,28 @@ namespace DoNotBeLazy.Components
         private void NoteAlwaysUseOrderEnd(Pawn pawn, SweepOrder ending, string reason)
         {
             Thing bench = ending.WorkstationTarget;
-            if (Find.TickManager == null || !IsAlwaysUse(bench))
+            if (Find.TickManager == null)
+            {
+                return;
+            }
+
+            // 207.8-A: the borrowed worker's bench order ended, whatever the reason.
+            if (alwaysUseBorrowed.TryGetValue(pawn, out Borrow borrow) && ReferenceEquals(ending.WorkstationTarget, borrow.Bench))
+            {
+                alwaysUseBorrowed.Remove(pawn);
+                alwaysUseBorrowNotBefore[borrow.Bench] = new KeyValuePair<Pawn, int>(pawn, Find.TickManager.TicksGame + AlwaysUseBackoffTicks);
+                bool resumes = borrow.Held != null && queuedOrders.TryGetValue(pawn, out List<SweepOrder> back) && back.Contains(borrow.Held);
+                Logger.Order($"ALWAYS-USE given back: {pawn.LabelShort} leaves {BenchText(borrow.Bench)} ({reason}); "
+                    + (borrow.AfterLoad ? "the order held before the save, if the pawn has one queued, starts again from the queue"
+                    : borrow.Held == null ? "nothing was held" : resumes
+                        ? $"the held {borrow.Held.WorkGiverDef.defName} order at {DescribeWhere(borrow.Held)} (was {borrow.HeldId}) starts again as a queued order"
+                        : $"the held {borrow.Held.WorkGiverDef.defName} order at {DescribeWhere(borrow.Held)} (was {borrow.HeldId}) is dropped with the pawn's other queued orders"));
+                if (reason.Contains("held order resumes"))
+                {
+                    return;
+                }
+            }
+            if (!IsAlwaysUse(bench))
             {
                 return;
             }
@@ -495,9 +560,9 @@ namespace DoNotBeLazy.Components
         // Why this colonist or slave is not picked, or null. The checks are the mod's existing
         // ones (PawnValidator, NeedMonitor); only "on a * order", asleep and
         // player-forced are written here.
-        private string AlwaysUseBlock(Pawn pawn, WorkGiverDef workGiver)
+        private string AlwaysUseBlock(Pawn pawn, WorkGiverDef workGiver, bool ignoreOrders = false)
         {
-            if (activeSweeps.ContainsKey(pawn) || queuedOrders.ContainsKey(pawn))
+            if (!ignoreOrders && (activeSweeps.ContainsKey(pawn) || queuedOrders.ContainsKey(pawn)))
             {
                 return "on another * order"; // 207.3-A
             }
@@ -741,7 +806,9 @@ namespace DoNotBeLazy.Components
                     : bound.Drafted ? $"{bound.LabelShort} is drafted"
                     : AlwaysUseBlock(bound, wg) is string blocked ? $"{bound.LabelShort} {blocked}"
                     : $"{bound.LabelShort} could not take it (reservation, forbidden or unreachable)";
-                return $"bound to {(bound == null ? "a missing pawn" : bound.LabelShort + "'s")} unfinished item, {why}";
+                string borrowNote = bound == null || bound.Dead ? "" : BorrowBlock(bound, wg, bench) is string nb
+                    ? $"; {bound.LabelShort} cannot be taken off for it: {nb}" : $"; {bound.LabelShort} is taken off their order for it";
+                return $"bound to {(bound == null ? "a missing pawn" : bound.LabelShort + "'s")} unfinished item, {why}{borrowNote}";
             }
 
             // Free pawns first; a bill with no free pawn is the bench line's reason.
@@ -825,38 +892,596 @@ namespace DoNotBeLazy.Components
             return string.Join("; ", parts.ToArray()) + $" (checked as {probe.LabelShort}, {free.Count} free pawn(s))";
         }
 
-        // Why vanilla's search rejected this ingredient: the same tests, one at a time.
+        // Why vanilla's search rejected this ingredient: the same tests, one at a time, so
+        // the line names the one that removed the last stack.
         private string WhyIngredientMissing(Thing bench, Bill bill, Pawn pawn, IngredientCount ing, out string kind)
         {
             string name = ing.Summary;
             bool unlimited = bill.ingredientSearchRadius >= 998f;
             float radiusSq = bill.ingredientSearchRadius * bill.ingredientSearchRadius;
-            int onMap = 0, inRadius = 0, notForbidden = 0, unreserved = 0, reachable = 0;
+            int matchesRecipe = 0, passesBillFilter = 0, inRadius = 0, notForbidden = 0, inArea = 0, unreserved = 0, reachable = 0;
+            int reachableCount = 0;
+            var rejectedDefs = new HashSet<string>();
             foreach (Thing t in map.listerThings.ThingsInGroup(ThingRequestGroup.HaulableEver))
             {
-                if (!t.Spawned || !ing.filter.Allows(t) || !bill.IsFixedOrAllowedIngredient(t))
+                if (!t.Spawned || !ing.filter.Allows(t))
                 {
                     continue;
                 }
-                onMap++;
+                matchesRecipe++;
+                if (!bill.IsFixedOrAllowedIngredient(t))
+                {
+                    // the bill's own ingredient filter: allowed defs, hit points range, quality range
+                    if (rejectedDefs.Count < 3) { rejectedDefs.Add(t.def.label); }
+                    continue;
+                }
+                passesBillFilter++;
                 if (!unlimited && (t.Position - bench.Position).LengthHorizontalSquared >= radiusSq) { continue; }
                 inRadius++;
-                if (t.IsForbidden(pawn)) { continue; }
+                if (t.IsForbidden(pawn))
+                {
+                    continue;
+                }
                 notForbidden++;
-                if (!pawn.CanReserve(t)) { continue; }
                 unreserved++;
+                inArea++;
+                if (!pawn.CanReserve(t)) { unreserved--; continue; }
                 if (!pawn.CanReach(t, PathEndMode.ClosestTouch, Danger.Deadly)) { continue; }
                 reachable++;
+                reachableCount += t.stackCount;
             }
+            // IsForbidden covers both the forbid flag and the pawn's allowed area; say which.
             string radius = unlimited ? "anywhere" : $"within the bill's search radius ({bill.ingredientSearchRadius:0})";
-            kind = onMap == 0 ? "none on the map" : inRadius == 0 ? "outside the radius" : notForbidden == 0 ? "forbidden"
-                : unreserved == 0 ? "in use" : reachable == 0 ? "unreachable" : "not enough";
-            if (onMap == 0) { return $"no {name} on the map"; }
-            if (inRadius == 0) { return $"no {name} {radius} ({onMap} elsewhere on the map)"; }
-            if (notForbidden == 0) { return $"{inRadius} {name} {radius} but forbidden or outside {pawn.LabelShort}'s allowed area"; }
-            if (unreserved == 0) { return $"{notForbidden} {name} {radius} but in use by other pawns"; }
+            kind = matchesRecipe == 0 ? "none on the map" : passesBillFilter == 0 ? "rejected by the bill's filter" : inRadius == 0 ? "outside the radius"
+                : notForbidden == 0 ? "forbidden or outside the allowed area" : unreserved == 0 ? "in use" : reachable == 0 ? "unreachable" : "not enough";
+            if (matchesRecipe == 0) { return $"no {name} on the map"; }
+            if (passesBillFilter == 0) { return $"{matchesRecipe} {name} on the map but the bill's own ingredient filter rejects all of them (allowed items, hit points or quality; e.g. {string.Join(", ", new List<string>(rejectedDefs).ToArray())})"; }
+            if (inRadius == 0) { return $"no {name} {radius} ({passesBillFilter} passing the bill's filter elsewhere on the map)"; }
+            if (notForbidden == 0) { return $"{inRadius} {name} {radius} but all are forbidden or outside {pawn.LabelShort}'s allowed area ({AreaText(pawn)})"; }
+            if (unreserved == 0) { return $"{notForbidden} {name} {radius} but all are reserved by other pawns"; }
             if (reachable == 0) { return $"{unreserved} {name} {radius} but {pawn.LabelShort} cannot reach them"; }
-            return $"not enough {name} {radius} ({reachable} usable stack(s) found, the count or mix is short)";
+            return $"only {reachableCount} usable of {ing.CountFor(bill.recipe):0} {name} {radius} (the rest forbidden, reserved or unreachable, or the mix is short)";
+        }
+
+        private static string AreaText(Pawn pawn)
+        {
+            Area a = pawn.playerSettings?.EffectiveAreaRestrictionInPawnCurrentMap;
+            return a == null ? "unrestricted" : "restricted to " + a.Label;
+        }
+
+        // ---- 207.8-A: a bill bound to a busy maker's unfinished item ----
+        // The one exception to "never a pawn on another * order": only the pawn the bill
+        // is bound to (Bill_ProductionWithUft.BoundWorker), only for that bill.
+
+        // Why this maker may not be taken off their order for this bench, or null.
+        private string BorrowBlock(Pawn maker, WorkGiverDef wg, Thing bench)
+        {
+            if (maker == null || maker.Dead || maker.Map != map || !AlwaysUsePool().Contains(maker))
+            {
+                return "is not a free colonist or slave on this map";
+            }
+            if (!activeSweeps.ContainsKey(maker) && !queuedOrders.ContainsKey(maker))
+            {
+                return "is not on a * order";
+            }
+            string other = AlwaysUseBlock(maker, wg, true);
+            if (other != null)
+            {
+                return other;
+            }
+            if (alwaysUseBorrowNotBefore.TryGetValue(bench, out KeyValuePair<Pawn, int> nb) && nb.Key == maker && Find.TickManager.TicksGame < nb.Value)
+            {
+                return "was just taken off an order for this bench";
+            }
+            if (activeSweeps.TryGetValue(maker, out SweepOrder cur))
+            {
+                if (cur.WorkstationTarget != null && IsAlwaysUse(cur.WorkstationTarget))
+                {
+                    return "is serving another flagged bench";
+                }
+                if (VehicleCompat.IsPersistentTargetWork(cur.WorkGiverDef))
+                {
+                    return "is on a vehicle order";
+                }
+            }
+            return null;
+        }
+
+        private bool TryBorrowBoundMaker(Thing bench, IBillGiver giver, List<WorkGiverDef> workGivers, List<Pawn> pool, string trigger)
+        {
+            foreach (Bill bill in giver.BillStack.Bills)
+            {
+                if (!(bill is Bill_ProductionWithUft uftBill) || uftBill.BoundUft == null || !bill.ShouldDoNow())
+                {
+                    continue;
+                }
+                Pawn maker = uftBill.BoundWorker;
+                WorkGiverDef wg = workGivers.Find(w => bill.recipe.requiredGiverWorkType == null || bill.recipe.requiredGiverWorkType == w.workType);
+                if (maker == null || wg == null || BorrowBlock(maker, wg, bench) != null || !pool.Contains(maker))
+                {
+                    continue;
+                }
+
+                var scanner = (WorkGiver_Scanner)wg.Worker;
+                int now = Find.TickManager.TicksGame;
+                var bills = new List<Bill>(giver.BillStack.Bills);
+                List<int> cooldowns = bills.ConvertAll(b => b.nextTickToSearchForIngredients);
+                Job probe;
+                try
+                {
+                    if (!maker.CanReach(bench, scanner.PathEndMode, maker.NormalMaxDanger()))
+                    {
+                        continue;
+                    }
+                    probe = JobForBillOnly(scanner, maker, bench, bills, bill);
+                }
+                finally
+                {
+                    for (int i = 0; i < bills.Count; i++) { bills[i].nextTickToSearchForIngredients = cooldowns[i]; }
+                }
+                if (probe == null || (probe.bill != null && probe.bill != bill))
+                {
+                    continue; // the maker cannot take this bill now (reserved, forbidden)
+                }
+
+                // Take the maker off: the old order ends (one ORDER ended line, reason says held),
+                // goes back first in the queue, then the bench order starts like a click's.
+                SweepOrder held = null;
+                string heldId = null;
+                if (activeSweeps.TryGetValue(maker, out held))
+                {
+                    heldId = OrderIdFor(maker);
+                    EndOrder(maker, $"taken off for the bound item at {BenchText(bench)}, held and resumes after");
+                    if (!queuedOrders.TryGetValue(maker, out List<SweepOrder> q))
+                    {
+                        q = new List<SweepOrder>();
+                        queuedOrders[maker] = q;
+                    }
+                    q.Insert(0, held);
+                }
+                Logger.Order($"ALWAYS-USE take-off: {maker.LabelShort} "
+                    + (held == null ? "(only queued orders, none active) " : $"off {heldId} ({held.WorkGiverDef.defName} {DescribeWhere(held)}) ")
+                    + $"for the unfinished item bound to {maker.LabelShort} in bill {bill.Label} at {BenchText(bench)}, because {trigger} and no other due bill could be given to a free pawn; the old order is held at the front of the queue");
+
+                string keysBefore = LastClickKeys;
+                LastClickKeys = "always-use flag, bound maker, no click";
+                try
+                {
+                    OnlyThisBill(bills, bill); // the maker was taken off for this item, not for another bill
+                    BeginWorkstationSweep(new List<Pawn> { maker }, bench, wg, scanner, true);
+                }
+                finally
+                {
+                    LastClickKeys = keysBefore;
+                    for (int i = 0; i < bills.Count; i++) { bills[i].nextTickToSearchForIngredients = cooldowns[i]; }
+                }
+                if (activeSweeps.TryGetValue(maker, out SweepOrder got) && got.WorkstationTarget == bench)
+                {
+                    bill.nextTickToSearchForIngredients = 0;
+                    got.BillLoadId = bill.GetUniqueLoadID(); // also when the first job only clears or refuels the bench
+                    alwaysUseBorrowed[maker] = new Borrow { Bench = bench, Bill = bill, Held = held, HeldId = heldId };
+                    alwaysUseReason.Remove(bench);
+                    return true;
+                }
+                // The bench order did not start: put the old one back at once.
+                alwaysUseBorrowNotBefore[bench] = new KeyValuePair<Pawn, int>(maker, now + AlwaysUseBackoffTicks);
+                if (held != null)
+                {
+                    StartNextQueued(maker);
+                }
+                Logger.Order($"ALWAYS-USE given back: {maker.LabelShort} could not start the bench order at {BenchText(bench)}; the held order starts again");
+                return false;
+            }
+            return false;
+        }
+
+        // The bench order of a borrowed worker ends when the bound item is done; the pawn
+        // does not stay on for other bills while an order is held.
+        private void CheckBorrowedWorkers()
+        {
+            foreach (KeyValuePair<Pawn, Borrow> kv in new List<KeyValuePair<Pawn, Borrow>>(alwaysUseBorrowed))
+            {
+                Pawn pawn = kv.Key;
+                Borrow b = kv.Value;
+                if (!activeSweeps.TryGetValue(pawn, out SweepOrder order) || order.WorkstationTarget != b.Bench)
+                {
+                    alwaysUseBorrowed.Remove(pawn);
+                    continue;
+                }
+                bool inStack = b.Bench is IBillGiver g && g.BillStack != null && g.BillStack.Bills.Contains(b.Bill);
+                bool stillBound = inStack && b.Bill is Bill_ProductionWithUft u && u.BoundUft != null && u.BoundWorker == pawn;
+                if (!stillBound)
+                {
+                    // Starting the held order replaces the pawn's job. Wait while it hauls the
+                    // product to storage (FinishRecipeAndStartStoringProduct starts a HaulToCell;
+                    // it would be dropped on the way) and while a need pause is served.
+                    if (pausedForNeed.ContainsKey(pawn)
+                        || (pawn.CurJobDef == JobDefOf.HaulToCell && pawn.carryTracker?.CarriedThing != null))
+                    {
+                        continue;
+                    }
+                    RemoveSweep(pawn, inStack ? "the bound item is finished, the held order resumes" : "the bound bill is gone, the held order resumes");
+                }
+            }
+        }
+
+
+        // ---- 207.8-B: an unfinished item whose maker cannot work it now ----
+        // User, 2026-12-19: "The always use puts whoever is available on the bill when the
+        // other person is no longer available to complete the bill ... the bench has someone
+        // assigned, they finish it if they have the skill or move to the next."
+        // Vanilla ties an item to its maker twice: UnfinishedThing.Creator (and the text copy
+        // creatorName; the setter writes both), and Bill_ProductionWithUft.BoundUft, whose
+        // BoundWorker is read from the item's Creator. WorkGiver_DoBill gives the finishing
+        // job only to the Creator (ClosestUnfinishedThingForBill and FinishUftJob both test
+        // Creator == pawn). So the one field moved is Creator; the item, its ingredients
+        // list and workLeft stay on the item, and the bill's BoundUft link stays as it is
+        // (the DoBill driver sets BoundBill itself when the job starts).
+
+        // Vanilla skips a bill while TicksGame <= its ingredient search cooldown. So the
+        // other bills are put on it, and this one taken off it: a failed search for a new
+        // item says nothing about finishing a started one. Callers put the cooldowns back.
+        private static void OnlyThisBill(List<Bill> bills, Bill only)
+        {
+            int now = Find.TickManager.TicksGame;
+            foreach (Bill b in bills)
+            {
+                b.nextTickToSearchForIngredients = b == only ? 0 : now;
+            }
+        }
+
+        // What the bench offers for this bill alone. A job without a bill clears the
+        // bench (WorkGiverUtility.HaulStuffOffBillGiverJob) or refuels it first.
+        private static Job JobForBillOnly(WorkGiver_Scanner scanner, Pawn pawn, Thing bench, List<Bill> bills, Bill bill)
+        {
+            OnlyThisBill(bills, bill);
+            return scanner.JobOnThing(pawn, bench, true);
+        }
+
+        // A finish order (section 55) on this item, running, paused or queued. A drafted
+        // pawn's does not count: the bench is given to another pawn then (207.6-B).
+        private bool HeldByFinishOrder(UnfinishedThing uft)
+        {
+            foreach (KeyValuePair<Pawn, SweepOrder> kv in activeSweeps)
+            {
+                if (kv.Value.FinishUft == uft && !kv.Key.Drafted)
+                {
+                    return true;
+                }
+            }
+            foreach (KeyValuePair<Pawn, List<SweepOrder>> kv in queuedOrders)
+            {
+                if (kv.Value.Exists(o => o.FinishUft == uft))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool JobTouchesItem(Job job, UnfinishedThing uft, Bill bill)
+        {
+            if (job == null)
+            {
+                return false;
+            }
+            if (job.bill == bill && bill != null)
+            {
+                return true;
+            }
+            if (job.targetA.Thing == uft || job.targetB.Thing == uft || job.targetC.Thing == uft)
+            {
+                return true;
+            }
+            return job.targetQueueB != null && job.targetQueueB.Exists(t => t.Thing == uft);
+        }
+
+        // Why the maker is not available for this work now, or null when the normal pick may use them.
+        private string MakerAway(Pawn maker, WorkGiverDef wg, List<Pawn> pool, Bill bill)
+        {
+            if (maker == null)
+            {
+                return "has no maker";
+            }
+            if (maker.Dead || !maker.Spawned || maker.Map != map)
+            {
+                return "is dead or not on this map";
+            }
+            if (!pool.Contains(maker))
+            {
+                return "is not a free colonist or slave on this map";
+            }
+            return AlwaysUseBlock(maker, wg) ?? (bill.PawnAllowedToStartAnew(maker) ? null : "is no longer allowed on the bill");
+        }
+
+        // Why the old maker still holds the item (working on it, queued, reserved), or null.
+        private string MakerHolds(Pawn maker, UnfinishedThing uft, Bill bill, Thing bench)
+        {
+            if (JobTouchesItem(maker.CurJob, uft, bill))
+            {
+                return "is working on it now";
+            }
+            JobQueue queue = maker.jobs?.jobQueue;
+            if (queue != null)
+            {
+                for (int i = 0; i < queue.Count; i++)
+                {
+                    if (JobTouchesItem(queue[i].job, uft, bill))
+                    {
+                        return "has it queued as a job";
+                    }
+                }
+            }
+            if (queuedOrders.TryGetValue(maker, out List<SweepOrder> q) && q.Exists(o => o.WorkstationTarget == bench))
+            {
+                return "has it queued as a * order";
+            }
+            List<ReservationManager.Reservation> reservations = map.reservationManager.ReservationsReadOnly;
+            for (int i = 0; i < reservations.Count; i++)
+            {
+                if (reservations[i].Claimant == maker && reservations[i].Target.Thing == uft)
+                {
+                    return "has it reserved";
+                }
+            }
+            return null;
+        }
+
+        // Items a due bill can finish: the bound one (vanilla lets nobody else take a bound
+        // item) or, when the bill has none, the spawned items of its recipe that no bill holds.
+        private List<UnfinishedThing> UnfinishedItemsFor(Bill_ProductionWithUft bill)
+        {
+            var items = new List<UnfinishedThing>();
+            Pawn ignore = bill.BoundWorker; // reading it lets vanilla drop a link whose maker is gone
+            if (bill.BoundUft != null)
+            {
+                if (bill.BoundUft.Spawned)
+                {
+                    items.Add(bill.BoundUft);
+                }
+                return items;
+            }
+            ThingDef def = bill.recipe?.unfinishedThingDef;
+            if (def == null)
+            {
+                return items;
+            }
+            foreach (Thing t in map.listerThings.ThingsOfDef(def))
+            {
+                if (t is UnfinishedThing u && u.Spawned && u.Recipe == bill.recipe && u.Creator != null && u.BoundBill == null
+                    && u.ingredients.TrueForAll(x => bill.IsFixedOrAllowedIngredient(x.def)))
+                {
+                    items.Add(u);
+                }
+            }
+            return items;
+        }
+
+        private bool TryHandOverUnfinished(Thing bench, IBillGiver giver, List<WorkGiverDef> workGivers, List<Pawn> pool, string trigger)
+        {
+            int now = Find.TickManager.TicksGame;
+            foreach (Bill bill in new List<Bill>(giver.BillStack.Bills))
+            {
+                if (!(bill is Bill_ProductionWithUft uftBill) || !bill.ShouldDoNow())
+                {
+                    continue;
+                }
+                if (alwaysUseHandOverBackoff.TryGetValue(bill, out int until) && now < until)
+                {
+                    continue;
+                }
+                WorkGiverDef wg = workGivers.Find(w => bill.recipe.requiredGiverWorkType == null || bill.recipe.requiredGiverWorkType == w.workType);
+                if (wg == null)
+                {
+                    continue;
+                }
+                foreach (UnfinishedThing uft in UnfinishedItemsFor(uftBill))
+                {
+                    Pawn maker = uft.Creator;
+                    string away = MakerAway(maker, wg, pool, bill);
+                    if (maker == null || away == null || MakerHolds(maker, uft, bill, bench) != null || HeldByFinishOrder(uft))
+                    {
+                        continue; // the maker is free (the normal pick gives them their own item) or still holds it
+                    }
+                    if (TryHandOver(bench, giver, uftBill, uft, wg, pool, maker, away, trigger, out bool asked))
+                    {
+                        alwaysUseHandOverBackoff.Remove(bill);
+                        alwaysUseHandOverSaid.Remove(bill);
+                        return true;
+                    }
+                    if (asked) // nobody free is not a refusal: look again at the next poll
+                    {
+                        alwaysUseHandOverBackoff[bill] = now + AlwaysUseBackoffTicks;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool TryHandOver(Thing bench, IBillGiver giver, Bill_ProductionWithUft bill, UnfinishedThing uft, WorkGiverDef wg, List<Pawn> pool, Pawn maker, string away, string trigger, out bool asked)
+        {
+            var scanner = (WorkGiver_Scanner)wg.Worker;
+            var candidates = new List<Pawn>();
+            foreach (Pawn p in pool)
+            {
+                if (p != maker && AlwaysUseBlock(p, wg) == null)
+                {
+                    candidates.Add(p);
+                }
+            }
+            asked = candidates.Count > 0;
+            if (!asked)
+            {
+                return false;
+            }
+            List<Pawn> ranked = RankForWorkstation(candidates, wg);
+            UnfinishedThing prevBound = bill.BoundUft;
+            var bills = new List<Bill>(giver.BillStack.Bills);
+            List<int> cooldowns = bills.ConvertAll(b => b.nextTickToSearchForIngredients);
+            var lacking = new List<string>();
+
+            foreach (Pawn pawn in ranked)
+            {
+                try
+                {
+                    // The bill's own conditions for a new pawn: skill, restriction to a named worker, slaves or mechs only.
+                    SkillRequirement lack = bill.recipe.FirstSkillRequirementPawnDoesntSatisfy(pawn);
+                    if (lack != null)
+                    {
+                        lacking.Add($"{pawn.LabelShort} (skill {lack.skill.defName} {lack.minLevel})");
+                        continue;
+                    }
+                    if (!bill.PawnAllowedToStartAnew(pawn))
+                    {
+                        lacking.Add($"{pawn.LabelShort} (the bill does not allow them)");
+                        continue;
+                    }
+                    if (uft.IsForbidden(pawn) || !pawn.CanReserve(uft) || !pawn.CanReach(uft, PathEndMode.Touch, pawn.NormalMaxDanger())
+                        || !pawn.CanReach(bench, scanner.PathEndMode, pawn.NormalMaxDanger()))
+                    {
+                        lacking.Add($"{pawn.LabelShort} (cannot reach or reserve the item or bench)");
+                        continue;
+                    }
+
+                    // Probe: the item is shown as the pawn's own only for this call and put back
+                    // before it ends, so a probe leaves nothing changed (the bill's link and the
+                    // ingredient search cooldowns are put back too).
+                    Job probe = null;
+                    uft.Creator = pawn;
+                    try
+                    {
+                        probe = JobForBillOnly(scanner, pawn, bench, bills, bill);
+                    }
+                    finally
+                    {
+                        uft.Creator = maker;
+                        if (bill.BoundUft != prevBound)
+                        {
+                            bill.SetBoundUft(prevBound);
+                        }
+                        for (int i = 0; i < bills.Count; i++) { bills[i].nextTickToSearchForIngredients = cooldowns[i]; }
+                    }
+                    if (probe == null || (probe.bill != null
+                        && (probe.bill != bill || probe.targetQueueB == null || !probe.targetQueueB.Exists(t => t.Thing == uft))))
+                    {
+                        lacking.Add($"{pawn.LabelShort} (the bench would not give them this item)");
+                        continue;
+                    }
+
+                    // The real hand-over, immediately before the pawn's bench order is made. If that
+                    // order does not start, the item goes back to its maker.
+                    float workLeft = uft.workLeft;
+                    int cooldown = bill.nextTickToSearchForIngredients;
+                    uft.Creator = pawn;
+                    bill.nextTickToSearchForIngredients = 0;
+                    string keysBefore = LastClickKeys;
+                    LastClickKeys = "always-use flag, item hand-over, no click";
+                    try
+                    {
+                        BeginWorkstationSweep(new List<Pawn> { pawn }, bench, wg, scanner, true);
+                    }
+                    finally
+                    {
+                        LastClickKeys = keysBefore;
+                    }
+                    if (activeSweeps.TryGetValue(pawn, out SweepOrder got) && got.WorkstationTarget == bench)
+                    {
+                        alwaysUsePickTick[bench] = Find.TickManager.TicksGame;
+                        alwaysUseReason.Remove(bench);
+                        Logger.Order($"ALWAYS-USE hand-over: {uft.LabelNoCount} ({uft.ThingID}, {workLeft:F0} work left, {uft.ingredients.Count} ingredient stack(s) kept) of bill {bill.Label} at {BenchText(bench)} "
+                            + $"from {maker.LabelShort} to {pawn.LabelShort}; {maker.LabelShort} {away}; because {trigger}; changed: the item's creator only; skipped before them: {(lacking.Count == 0 ? "none" : string.Join(", ", lacking.ToArray()))}");
+                        return true;
+                    }
+                    uft.Creator = maker;
+                    bill.nextTickToSearchForIngredients = cooldown;
+                    if (bill.BoundUft != prevBound)
+                    {
+                        bill.SetBoundUft(prevBound);
+                    }
+                    lacking.Add($"{pawn.LabelShort} (the bench order did not start)");
+                }
+                catch (Exception ex)
+                {
+                    // An order that did start keeps its item.
+                    if (!activeSweeps.TryGetValue(pawn, out SweepOrder started) || started.WorkstationTarget != bench)
+                    {
+                        uft.Creator = maker;
+                    }
+                    GroupOrderPawnExceptionCaught(pawn, wg.defName, ex);
+                }
+            }
+            string said = uft.ThingID + away + string.Join(", ", lacking.ToArray());
+            if (alwaysUseHandOverSaid.TryGetValue(bill, out string before) && before == said)
+            {
+                return false;
+            }
+            alwaysUseHandOverSaid[bill] = said;
+            Logger.Message($"ALWAYS-USE hand-over: nobody could take {uft.LabelNoCount} ({uft.ThingID}) of bill {bill.Label} at {BenchText(bench)} from {maker.LabelShort} ({maker.LabelShort} {away}); {(lacking.Count == 0 ? "no free pawn" : string.Join(", ", lacking.ToArray()))}");
+            return false;
+        }
+
+        // Borrow records survive a save (pawn, bench and bill), so after a load the bench
+        // order still ends with the item and the held order comes back.
+        private void ExposeBorrows()
+        {
+            List<Pawn> pawns = null;
+            List<Thing> benches = null;
+            List<Bill> bills = null;
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                pawns = new List<Pawn>();
+                benches = new List<Thing>();
+                bills = new List<Bill>();
+                foreach (KeyValuePair<Pawn, Borrow> kv in alwaysUseBorrowed)
+                {
+                    if (kv.Key != null && !kv.Key.Destroyed && kv.Value.Bench != null && !kv.Value.Bench.Destroyed && kv.Value.Bill != null && !kv.Value.Bill.DeletedOrDereferenced)
+                    {
+                        pawns.Add(kv.Key);
+                        benches.Add(kv.Value.Bench);
+                        bills.Add(kv.Value.Bill);
+                    }
+                }
+                if (pawns.Count == 0)
+                {
+                    return;
+                }
+            }
+            Scribe_Collections.Look(ref pawns, "dnblBorrowPawns", LookMode.Reference);
+            Scribe_Collections.Look(ref benches, "dnblBorrowBenches", LookMode.Reference);
+            Scribe_Collections.Look(ref bills, "dnblBorrowBills", LookMode.Reference);
+            // Scribe hands a Reference list back in ResolvingCrossRefs only; by PostLoadInit
+            // these locals are null again.
+            if (Scribe.mode == LoadSaveMode.ResolvingCrossRefs && pawns != null && benches != null && bills != null)
+            {
+                loadedBorrowPawns = pawns;
+                loadedBorrowBenches = benches;
+                loadedBorrowBills = bills;
+            }
+        }
+
+        // Called from FinalizeInit once the orders are back.
+        private void RestoreBorrows()
+        {
+            if (loadedBorrowPawns == null)
+            {
+                return;
+            }
+            int n = Math.Min(loadedBorrowPawns.Count, Math.Min(loadedBorrowBenches.Count, loadedBorrowBills.Count));
+            for (int i = 0; i < n; i++)
+            {
+                Pawn pawn = loadedBorrowPawns[i];
+                Thing bench = loadedBorrowBenches[i];
+                Bill bill = loadedBorrowBills[i];
+                if (pawn == null || bench == null || bill == null || !activeSweeps.TryGetValue(pawn, out SweepOrder o) || o.WorkstationTarget != bench)
+                {
+                    continue;
+                }
+                alwaysUseBorrowed[pawn] = new Borrow { Bench = bench, Bill = bill, Held = null, HeldId = null, AfterLoad = true };
+                Logger.Order($"ALWAYS-USE borrow restored after load: {pawn.LabelShort} at {BenchText(bench)} for bill {bill.Label}; the bench order ends when the bound item is done");
+            }
+            loadedBorrowPawns = null;
+            loadedBorrowBenches = null;
+            loadedBorrowBills = null;
         }
 
         private void DropAlwaysUse(Thing bench, string why)
