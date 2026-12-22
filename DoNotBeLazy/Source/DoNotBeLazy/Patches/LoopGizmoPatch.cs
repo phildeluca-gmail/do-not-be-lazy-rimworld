@@ -135,7 +135,10 @@ namespace DoNotBeLazy.Patches
                 return;
             }
 
-            pawn.Map?.GetComponent<SweepManager>()?.ClearSweeps(pawn, "drop everything pressed");
+            SweepManager manager = pawn.Map?.GetComponent<SweepManager>();
+            manager?.ClearSweeps(pawn, "drop everything pressed");
+            // Section 81: the drop jobs replace the queue; no prioritize mark may outlive it.
+            manager?.ClearFollowOnWork(pawn);
 
             // ORDER lines, 2026-10-02 - see SweepManager.NextOrderId. The
             // started line is written when the first queued job is accepted

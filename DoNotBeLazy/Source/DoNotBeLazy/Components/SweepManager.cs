@@ -842,6 +842,12 @@ namespace DoNotBeLazy.Components
             // loadID of ourJob when it sat in the pawn's job queue at save
             // (ourJobId covers only the running job).
             public int ourQueuedJobId = -1;
+            // Section 81: loadID of a queued player order's finalizer job (-1 none).
+            public int queueFinalizerId = -1;
+            // Section 81: follow-on work of a queued order still live, and a mark held off.
+            public bool followOnWork;
+            public IntVec3 parkedCell;
+            public WorkGiverDef parkedGiver;
             // True on every row saved by a build that writes issuedJobIds.
             // Such a row is exact: only the tagged jobs are re-marked after
             // a load. The target-based guess (IsRestoredOwnStep) is for older
@@ -861,6 +867,13 @@ namespace DoNotBeLazy.Components
                 Scribe_Values.Look(ref pausedNeed, "pausedNeed");
                 Scribe_Values.Look(ref ourJobId, "ourJobId", -1);
                 Scribe_Values.Look(ref ourQueuedJobId, "ourQueuedJobId", -1);
+                Scribe_Values.Look(ref queueFinalizerId, "queueFinalizerId", -1);
+                Scribe_Values.Look(ref followOnWork, "followOnWork", false);
+                if (Scribe.mode != LoadSaveMode.Saving || parkedGiver != null)
+                {
+                    Scribe_Values.Look(ref parkedCell, "parkedCell");
+                    Scribe_Defs.Look(ref parkedGiver, "parkedGiver");
+                }
                 Scribe_Values.Look(ref tagsSaved, "tagsSaved", false);
                 if (Scribe.mode != LoadSaveMode.Saving || (issuedJobIds != null && issuedJobIds.Count > 0))
                 {
@@ -960,6 +973,16 @@ namespace DoNotBeLazy.Components
                 }
                 row.issuedJobIds = IssuedJobIds(pawn);
                 row.tagsSaved = true;
+                if (queueFinalizers.TryGetValue(pawn, out int finalizerId))
+                {
+                    row.queueFinalizerId = finalizerId;
+                }
+                row.followOnWork = followOnPawns.Contains(pawn);
+                if (parkedMarks.TryGetValue(pawn, out ParkedMark parked))
+                {
+                    row.parkedCell = parked.Cell;
+                    row.parkedGiver = parked.Giver;
+                }
                 if (vanillaRestInterruption.TryGetValue(pawn, out string restBy))
                 {
                     row.restInterruptedBy = restBy;
@@ -1131,6 +1154,18 @@ namespace DoNotBeLazy.Components
             foreach (SavedPawn row in rows)
             {
                 Pawn pawnRow = row?.pawn;
+                if (pawnRow != null && row.queueFinalizerId >= 0)
+                {
+                    queueFinalizers[pawnRow] = row.queueFinalizerId;
+                }
+                if (pawnRow != null && row.followOnWork)
+                {
+                    followOnPawns.Add(pawnRow);
+                }
+                if (pawnRow != null && row.parkedGiver != null)
+                {
+                    parkedMarks[pawnRow] = new ParkedMark { Cell = row.parkedCell, Giver = row.parkedGiver };
+                }
                 if (pawnRow != null && row.pausedNeed != null && pausedForNeed.TryGetValue(pawnRow, out PauseInfo restoredPause))
                 {
                     // Q39 review: a restored pause remembers that Rest was low.
@@ -2067,6 +2102,9 @@ namespace DoNotBeLazy.Components
             // Section 73: flagged benches only; returns at once when none is flagged.
             PollAlwaysUse();
 
+            // Section 77: meals queued behind a clothes change.
+            PollQueuedMeals();
+
             if (activeSweeps.Count == 0 || Find.TickManager.TicksGame % StateCheckIntervalTicks != 0)
             {
                 return;
@@ -2102,9 +2140,21 @@ namespace DoNotBeLazy.Components
                     // Architecture section 52.
                     if (pawn.Drafted)
                     {
-                        if (!pausedForNeed.ContainsKey(pawn))
+                        // vanilla's draft clears the mark; drop our copy too
+                        parkedMarks.Remove(pawn);
+                        followOnPawns.Remove(pawn);
+                        if (!pausedForNeed.TryGetValue(pawn, out PauseInfo draftedPause))
                         {
                             PauseForDraft(pawn);
+                        }
+                        // Section 81: drafting clears the job queue (vanilla's
+                        // Drafted setter), so the queued order is gone. Relabel
+                        // so the resume line does not call it done.
+                        else if (draftedPause.need == QueuedOrderPauseLabel && !PlayersQueuedOrder(pawn, out _))
+                        {
+                            draftedPause.need = DraftPauseLabel;
+                            pausedForNeed[pawn] = draftedPause;
+                            Logger.Order($"ORDER {OrderIdFor(pawn)} paused - drafted: {pawn.LabelShort} (the draft dropped the player's queued order)");
                         }
 
                         continue;
@@ -2159,6 +2209,15 @@ namespace DoNotBeLazy.Components
 
                     // Section 70 (2026-12-18): a transport pod launched mid-order.
                     if (TryEndGoneTargetOrder(pawn, activeOrder))
+                    {
+                        continue;
+                    }
+
+                    ParkEarlyMark(pawn);
+
+                    // Section 81: before the resume and the retries, any of which
+                    // could hand out work and clear the player's queued order.
+                    if (TryPauseForPlayersOrder(pawn, activeOrder))
                     {
                         continue;
                     }
@@ -2298,6 +2357,16 @@ namespace DoNotBeLazy.Components
             // 2026-11-15: a job this mod gave back after a need pause is forced but ours.
             if (current != null && current.playerForced && !ReferenceEquals(current, mine) && !IsModIssued(current))
             {
+                // Section 81: it waited in the queue - pause, do not end.
+                if (StartedFromQueue(pawn, current))
+                {
+                    if (!pausedForNeed.ContainsKey(pawn))
+                    {
+                        PauseForPlayersOrder(pawn, order, current);
+                    }
+                    return;
+                }
+
                 ClearSweeps(pawn, $"the player gave this pawn a different order (now on {DescribeJob(current)} from {DescribeJobSource(current)})");
                 lastReportedForeignJob.Remove(pawn);
                 return;
@@ -2570,6 +2639,60 @@ namespace DoNotBeLazy.Components
             job.countQueue = new List<int> { 1 };
             job.haulMode = HaulMode.ToCellNonStorage;
             return job;
+        }
+
+        // Section 80: which test in FinishUftJobFor refuses this pawn, in the same order
+        // as that method. holder is set only when another pawn's reservation on the item
+        // or the bench is the cause (the case a finish order waits out). Null when none
+        // of the tests refuses (the null came from elsewhere).
+        internal string FinishRefusalText(Pawn pawn, SweepOrder order, out Pawn holder)
+        {
+            holder = null;
+            UnfinishedThing uft = order.FinishUft;
+            Thing table = order.WorkstationTarget;
+            if (uft == null || table == null)
+            {
+                return null;
+            }
+            if (!uft.Spawned)
+            {
+                return "the item is not on the ground (carried)";
+            }
+            if (!(FindBill(table, order.BillLoadId) is Bill_ProductionWithUft bill) || bill.DeletedOrDereferenced)
+            {
+                return "the ordered bill is gone";
+            }
+            if (bill.suspended)
+            {
+                return "the ordered bill is suspended";
+            }
+            if (!(table is IBillGiver giver) || !giver.CurrentlyUsableForBills())
+            {
+                return "the bench cannot be used for bills now";
+            }
+            if (uft.IsForbidden(pawn))
+            {
+                return "the item is forbidden";
+            }
+            if (!map.reservationManager.CanReserve(pawn, uft))
+            {
+                holder = map.reservationManager.FirstRespectedReserver(uft, pawn);
+                return holder != null ? $"the item is reserved by {holder.LabelShort}" : "the item cannot be reserved";
+            }
+            if (!pawn.CanReach(uft, PathEndMode.Touch, Danger.Deadly))
+            {
+                return "the item cannot be reached";
+            }
+            if (!map.reservationManager.CanReserve(pawn, table))
+            {
+                holder = map.reservationManager.FirstRespectedReserver(table, pawn);
+                return holder != null ? $"the bench is reserved by {holder.LabelShort}" : "the bench cannot be reserved";
+            }
+            if (!pawn.CanReach(table, PathEndMode.InteractionCell, Danger.Deadly))
+            {
+                return "the bench cannot be reached";
+            }
+            return null;
         }
 
         private static bool JobIsQueued(Pawn pawn, Job job)
@@ -3793,6 +3916,11 @@ namespace DoNotBeLazy.Components
             // As TryResumeFromNeed: a player-forced job that is not ours means
             // the player took the pawn; the order and its queue end now.
             Job clicked = pawn.jobs?.curJob;
+            // Section 81: not while a player's order that waited in the queue runs or waits.
+            if (!pawn.Drafted && PlayersQueuedOrder(pawn, out _))
+            {
+                return true;
+            }
             if (!pawn.Drafted && clicked != null && clicked.playerForced && !IsModIssued(clicked))
             {
                 goneTargetHold.Remove(pawn);
@@ -3993,6 +4121,13 @@ namespace DoNotBeLazy.Components
             endOrderAfterJob.Remove(pawn);
             DiscardHeldSteps(pawn);
             pausedForNeed.Remove(pawn);
+            // the player's order may still be ahead: give vanilla its mark back
+            if (pawn.jobs != null && HasQueuedPlayerJob(pawn))
+            {
+                RestoreParkedMark(pawn);
+            }
+            parkedMarks.Remove(pawn);
+            followOnPawns.Remove(pawn);
             goneTargetHold.Remove(pawn);
             consecutiveFailures.Remove(pawn);
             ClearUncountedState(pawn);
@@ -4081,7 +4216,7 @@ namespace DoNotBeLazy.Components
                 // click that it did not.
                 if (pausedForNeed.TryGetValue(pawn, out PauseInfo heldPause))
                 {
-                    Logger.Message($"{pawn.LabelShort}: repeated click on {current.WorkGiverDef.defName} did not lift the need pause ({heldPause.need}) - a click never overrides a need threshold");
+                    Logger.Message($"{pawn.LabelShort}: repeated click on {current.WorkGiverDef.defName} did not lift the pause ({heldPause.need}) - a repeat click never does");
                 }
 
                 return false;
@@ -4197,6 +4332,14 @@ namespace DoNotBeLazy.Components
                 ScannerCompat.FoundSomething(scannerComp, ref next.MaxScanDays);
             }
 
+            // Section 81: a player's queued order is still ahead; the first job
+            // would clear it.
+            if (PlayersQueuedOrder(pawn, out Job ahead))
+            {
+                PauseForPlayersOrder(pawn, next, ahead);
+                return;
+            }
+
             string need = NeedMonitor.CriticalNeedLabelFor(pawn);
             if (need != null)
             {
@@ -4286,7 +4429,7 @@ namespace DoNotBeLazy.Components
             }
 
             heldQueueSteps[pawn] = taken;
-            Logger.Message($"{pawn.LabelShort}: paused - holding {taken.Count} queued step(s) of the order ({string.Join(", ", taken.Select(q => DescribeJob(q.job)).ToArray())}) until the need is served");
+            Logger.Message($"{pawn.LabelShort}: paused - holding {taken.Count} queued step(s) of the order ({string.Join(", ", taken.Select(q => DescribeJob(q.job)).ToArray())}) until the pause ends");
         }
 
         private List<QueuedJob> TakeHeldSteps(Pawn pawn)
@@ -4496,7 +4639,21 @@ namespace DoNotBeLazy.Components
             string capCut = cur != null && IsProtectedFromNeedInterrupt(cur) && !IsProtectedFromNeedInterrupt(cur, pawn)
                 ? $"{pawn.LabelShort}: pulled off emergency work {DescribeJob(cur)} for {forcedKind} - {NeedMonitor.EmergencyCapNeed(pawn)} is {NeedMonitor.EmergencyCapPoints * 100f:F0} points or more under its threshold (rule: emergency cap, section 60 b)"
                 : null;
+            List<QueuedJob> playerJobs = QueuedWorkBeforeNeeds ? null : TakePlayerJobs(pawn);
+            // the player's running job goes back through the queue, not through our copy too
+            if (playerJobs != null && StartedFromQueue(pawn, cur))
+            {
+                copy = null;
+            }
             bool took = GiveJob(pawn, job, false, forcedKind);
+            for (int i = 0; playerJobs != null && i < playerJobs.Count; i++)
+            {
+                // not cut (our job waits behind it): no second copy
+                if (playerJobs[i].job.loadID != pawn.jobs.curJob?.loadID)
+                {
+                    pawn.jobs.jobQueue.EnqueueLast(playerJobs[i].job, playerJobs[i].tag);
+                }
+            }
             if (took && capCut != null && pawn.jobs?.curJob?.loadID != curLoadID)
             {
                 Logger.Message(capCut);
@@ -4733,14 +4890,17 @@ namespace DoNotBeLazy.Components
             // different problem. it should be sent for food as soon as it
             // pauses." No more waiting on NeedMonitor's poll - act here,
             // synchronously, the instant the pause is recorded.
-            if (need != null && need.StartsWith("Food"))
+            // Section 81: not over a player's order that waited in the queue; the
+            // NeedMonitor poll sends the pawn once that order is done.
+            bool playerFirst = QueuedWorkGoesFirst(pawn);
+            if (need != null && need.StartsWith("Food") && !playerFirst)
             {
                 TryForceEatNow(pawn);
             }
 
             // Section 54: a craving pause sends the pawn for its drug at once,
             // as a Food pause sends it for a meal.
-            if (need != null && need.StartsWith("Craving"))
+            if (need != null && need.StartsWith("Craving") && !playerFirst)
             {
                 TryForceCravingNow(pawn, false);
             }
@@ -5030,6 +5190,12 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            // Section 77: a clothes change is not cut off; the meal waits in the job queue.
+            if (!replaceIngest && TryQueueMealBehindClothes(pawn, curJob))
+            {
+                return;
+            }
+
             string tag = replaceIngest ? "replacing stalled Ingest: " : isRetry ? "retry: " : "";
             Thing skip = pausedForNeed.TryGetValue(pawn, out PauseInfo skipInfo) ? skipInfo.stalledFood : null;
 
@@ -5054,9 +5220,15 @@ namespace DoNotBeLazy.Components
             // does not recognise as "ours" and ends the whole sweep with
             // "the player gave this pawn a different order."
             ourJob[pawn] = job;
+            float foodBeforeMeal = pawn.needs?.food?.CurLevelPercentage ?? 0f;
             GiveNeedJob(pawn, job, "forced meal");
             NoteOwnNeedJob(pawn, job);
             Thing food = job.targetA.Thing;
+            // Section 77: the ending of this meal with the exact reason, from the driver itself.
+            if (pawn.jobs?.curJob != null && pawn.jobs.curJob.loadID == job.loadID && pawn.jobs.curJob.def == JobDefOf.Ingest)
+            {
+                AddMealEndLine(pawn, food, foodBeforeMeal, null);
+            }
             Logger.Message($"{pawn.LabelShort}: {tag}forced to eat {food?.LabelShort ?? job.def.defName} (mood effect {moodEffect:F0}, {candidateCount} candidate{(candidateCount == 1 ? "" : "s")} considered; {choiceNote}){dropped} - sweep stays paused until Food is satisfied");
 
             // A forced meal succeeded - clear the decline suppression below
@@ -5431,7 +5603,9 @@ namespace DoNotBeLazy.Components
             // pause issued. Never a player-forced or emergency job.
             bool ordinaryWork = IsOrdinaryWork(pawn, curJob);
             bool onOwnJoyJob = curJob != null && IsOwnNeedJob(paused, curJob) && curJob.def != JobDefOf.Ingest && curJob.def != JobDefOf.LayDown;
-            if (!idle && !onNonForcedRestJob && !ordinaryWork && !onOwnJoyJob)
+            // Section 77: a clothes change is not a blocker; the meal is queued behind it.
+            bool onClothesChange = IsClothesChange(curJob);
+            if (!idle && !onNonForcedRestJob && !ordinaryWork && !onOwnJoyJob && !onClothesChange)
             {
                 // Food cannot be served now; let Rest and Recreation proceed.
                 // Not while eating: nothing else may interrupt that anyway.
@@ -5506,7 +5680,7 @@ namespace DoNotBeLazy.Components
             // throttle - see change B.)
 
             // One line per retry (already throttled to ForceEatRetryTicks).
-            string eatInterrupted = idle || onNonForcedRestJob ? "" : $" (interrupting {(onOwnJoyJob ? "the recreation job this pause issued" : "ordinary work")}: {DescribeJob(curJob)})";
+            string eatInterrupted = idle || onNonForcedRestJob ? "" : onClothesChange ? $" (not interrupting {DescribeJob(curJob)}; the meal is queued behind it)" : $" (interrupting {(onOwnJoyJob ? "the recreation job this pause issued" : "ordinary work")}: {DescribeJob(curJob)})";
             Logger.Message($"{pawn.LabelShort}: retrying a forced meal - {NeedMonitor.LevelsText(pawn)}{eatInterrupted}");
             TryForceEatNow(pawn, isRetry: true);
         }
@@ -6873,6 +7047,7 @@ namespace DoNotBeLazy.Components
                     areaRetries.Remove(pawn);
                     consecutiveFailures.Remove(pawn);
                     ClearUncountedState(pawn);
+                    if (!appendBehindCurrentJob) ForgetOldMark(pawn);
                     activeSweeps[pawn] = order;
                     NoteOrderIssued(pawn, order);
                     joined++;
@@ -6915,6 +7090,7 @@ namespace DoNotBeLazy.Components
                         + (appendBehindCurrentJob ? $" - queued behind {pawn.LabelShort}'s current job, not interrupting it" : ""));
                     ourJob[pawn] = job;
                     GiveJob(pawn, job, appendBehindCurrentJob);
+                    if (!appendBehindCurrentJob) ForgetOldMark(pawn); // the queue is wiped now
                 }
                 catch (Exception ex)
                 {
@@ -6967,6 +7143,7 @@ namespace DoNotBeLazy.Components
             DiscardHeldSteps(pawn);
             pausedForNeed.Remove(pawn);
             workstationRetryAt.Remove(pawn);
+            ForgetOldMark(pawn);
             activeSweeps[pawn] = order;
             // The issued line names its source (NoteOrderIssued is LOCKED H2 and reads
             // LastClickKeys, which is null outside a click and would read "a queued order").
@@ -7111,6 +7288,7 @@ namespace DoNotBeLazy.Components
                         ScannerCompat.FoundSomething(scannerComp, ref order.MaxScanDays);
                     }
 
+                    if (!appendBehindCurrentJob) ForgetOldMark(pawn);
                     activeSweeps[pawn] = order;
                     NoteOrderIssued(pawn, order);
 
@@ -7148,6 +7326,7 @@ namespace DoNotBeLazy.Components
                     areaRetries.Remove(pawn);
                     ourJob[pawn] = job;
                     GiveJob(pawn, job, appendBehindCurrentJob);
+                    if (!appendBehindCurrentJob) ForgetOldMark(pawn); // the queue is wiped now
                     return;
                 }
                 catch (Exception ex)
@@ -7342,6 +7521,7 @@ namespace DoNotBeLazy.Components
                         continue;
                     }
 
+                    if (!appendBehindCurrentJob) ForgetOldMark(pawn);
                     activeSweeps[pawn] = order;
                     NoteOrderIssued(pawn, order);
 
@@ -7383,6 +7563,7 @@ namespace DoNotBeLazy.Components
                     DiscardHeldSteps(pawn);
                     pausedForNeed.Remove(pawn);
                     AssignNextTask(pawn, order, null, appendBehindCurrentJob);
+                    if (!appendBehindCurrentJob) ForgetOldMark(pawn); // the queue is wiped now
                 }
                 catch (Exception ex)
                 {
@@ -7489,6 +7670,7 @@ namespace DoNotBeLazy.Components
                 string nowText = nowOn == null
                     ? "no job"
                     : $"{DescribeJob(nowOn)} from {DescribeJobSource(nowOn)}";
+                parkedMarks.Remove(pawn);
                 ClearSweeps(pawn, $"the player gave this pawn a different order (now on {nowText})");
                 return;
             }
@@ -7510,6 +7692,14 @@ namespace DoNotBeLazy.Components
                     return;
                 }
                 RemoveSweep(pawn, pendingEnd.Value);
+                return;
+            }
+
+            // Section 81 (Q224.1-A): a player's order waited in the queue. Pause
+            // before anything here hands out work over it or counts a failure. A
+            // pawn already paused goes through the pause branch below.
+            if (TryPauseForPlayersOrder(pawn, order))
+            {
                 return;
             }
 
@@ -7560,8 +7750,10 @@ namespace DoNotBeLazy.Components
                 // never per tick, naming why it ended and what replaced it
                 // if knowable - the record that was missing for Lerb, whose
                 // forced Ingest ended unlogged and left no trail to LayDown.
-                // Only fires for the job we ourselves forced (ourJob[pawn]
-                // is a reference match, same test EndOrder uses above).
+                // Only fires for the job we ourselves forced. 2026-12-20: matched
+                // by loadID and the def saved before the end. The ended Job is back
+                // in the pool by now (def null, or reused), so testing its def
+                // missed most endings and the two-failed-meals rule with them.
                 ourJob.TryGetValue(pawn, out Job forcedJob);
                 if (endedJob != null && paused.cravingJob != null && ReferenceEquals(endedJob, paused.cravingJob))
                 {
@@ -7569,7 +7761,8 @@ namespace DoNotBeLazy.Components
                     NoteCravingJobEnded(pawn, condition);
                     paused = pausedForNeed[pawn];
                 }
-                else if (endedJob != null && ReferenceEquals(endedJob, forcedJob) && endedJob.def == JobDefOf.Ingest)
+                else if (endedDef == JobDefOf.Ingest
+                    && ((paused.hasNeedJob && endedLoadID == paused.needJobId) || (endedJob != null && ReferenceEquals(endedJob, forcedJob))))
                 {
                     Job replacement = pawn.jobs?.curJob;
                     string replacementText = replacement == null
@@ -7579,7 +7772,7 @@ namespace DoNotBeLazy.Components
                     NoteMealAttemptEnded(pawn, condition);
                     paused = pausedForNeed[pawn];
                 }
-                else if (endedJob != null && endedJob.def == JobDefOf.Ingest && paused.need.StartsWith("Food")
+                else if (endedDef == JobDefOf.Ingest && paused.need.StartsWith("Food")
                     && paused.foodDeferredToVanilla && !paused.vanillaIngestEndLogged)
                 {
                     // 2026-10-18: the vanilla Ingest we deferred to ended while
@@ -7624,7 +7817,7 @@ namespace DoNotBeLazy.Components
                     return;
                 }
 
-                if (HoldForOwnNeedJob(pawn, paused))
+                if (HoldForOwnNeedJob(pawn, paused) || HoldForQueuedPlayerOrder(pawn, order))
                 {
                     return;
                 }
@@ -7768,6 +7961,13 @@ namespace DoNotBeLazy.Components
             // instead of drawing from a pool.
             if (condition == JobCondition.Succeeded)
             {
+                // Section 81: a player's order (a queued Be Lazy button, say) that is
+                // already the current job is not handed the next task over its head;
+                // TryReportForeignJob ends the order as for any player order.
+                if (HoldForQueuedPlayerOrder(pawn, order))
+                {
+                    return;
+                }
                 consecutiveFailures.Remove(pawn);
                 lossStreak.Remove(pawn);
                 AssignNextTask(pawn, order);
@@ -8205,6 +8405,48 @@ namespace DoNotBeLazy.Components
         // (JobMaker.ReturnToPool), so a recycled instance could compare equal.
         private static readonly Dictionary<Pawn, int> pauseCheckLogged = new Dictionary<Pawn, int>();
 
+        // Section 81 (Q224.1-A, 2026-12-21): while a player's order runs or waits
+        // in the queue, a paused order is not resumed (the resume's GiveJob would
+        // cut it off or clear the queue). Our own queued steps (mod-issued) never
+        // hold. Logged once per job.
+        private readonly Dictionary<Pawn, int> queuedOrderHoldLogged = new Dictionary<Pawn, int>();
+
+        // A player-forced job that this mod did not issue and that is not the order's
+        // own work (our steps, need jobs, meals and queued * steps are all stamped
+        // by NoteModIssued).
+        private static bool IsForeignPlayerJob(Job job, SweepOrder order)
+        {
+            return job != null && job.playerForced && !IsModIssued(job) && !IsPausedOrderOwnWork(job, order);
+        }
+
+        private bool HoldForQueuedPlayerOrder(Pawn pawn, SweepOrder order)
+        {
+            // The job before it ends, a one-tick Wait may run, then the player's
+            // order starts: it is either the current job or still in the queue.
+            Job held = pawn.jobs?.curJob;
+            bool running = IsForeignPlayerJob(held, order) || StartedFromQueue(pawn, held);
+            if (!running && !PlayersQueuedOrder(pawn, out held))
+            {
+                queuedOrderHoldLogged.Remove(pawn);
+                return false;
+            }
+
+            // Section 81: follow-on work (LogFollowOn records it) and the gaps between
+            // its jobs are no new player order: hold without a line.
+            if (IsFollowOnJob(held) || (!running && !HasQueuedPlayerJob(pawn)))
+            {
+                return true;
+            }
+
+            if (!queuedOrderHoldLogged.TryGetValue(pawn, out int seen) || seen != held.loadID)
+            {
+                queuedOrderHoldLogged[pawn] = held.loadID;
+                Logger.Message($"{pawn.LabelShort}: resume held - the player's order {DescribeJob(held)} is {(running ? "running" : "queued")}; it goes first");
+                Logger.Order($"ORDER {OrderIdFor(pawn)} paused: {pawn.LabelShort} (still held, player's order {DescribeJob(held)} goes first)");
+            }
+            return true;
+        }
+
         // A player-forced job with no mod-issued mark that still does the
         // paused order's work. Station order: the job's targetA is the order's
         // own station, and for a DoBill (targetA is the bench) the ordered bill
@@ -8252,8 +8494,10 @@ namespace DoNotBeLazy.Components
             // draft pause is still held, is a different order, not a pause to
             // resume over. Mod-issued jobs (need jobs, the given-back job) pass.
             Job clicked = pawn.jobs?.curJob;
+            // Section 81: an order that waited in the queue is not a takeover;
+            // the hold below keeps the pause until it is done.
             if (!pawn.Drafted && clicked != null
-                && clicked.playerForced && !IsModIssued(clicked))
+                && clicked.playerForced && !IsModIssued(clicked) && !StartedFromQueue(pawn, clicked))
             {
                 // 2026-12-12 (Q190, Hawk DNBL-1053-67): a forced job that does
                 // the paused order's own work (its WorkGiverDef, or a bill at
@@ -8282,7 +8526,7 @@ namespace DoNotBeLazy.Components
                 return true;
             }
 
-            if (HoldForOwnNeedJob(pawn, paused))
+            if (HoldForOwnNeedJob(pawn, paused) || HoldForQueuedPlayerOrder(pawn, order))
             {
                 return true;
             }
@@ -8300,10 +8544,19 @@ namespace DoNotBeLazy.Components
         // Resume lines. A pause that began on a draft says "resumed - undrafted".
         private void LogResume(Pawn pawn, PauseInfo paused, SweepOrder order)
         {
+            ClearFollowOnWork(pawn);
             if (paused.need == DraftPauseLabel)
             {
                 Logger.Message($"{pawn.LabelShort}: undrafted, resuming sweep ({order.WorkGiverDef.defName})");
                 Logger.Order($"ORDER {OrderIdFor(pawn)} resumed - undrafted: {pawn.LabelShort} ({NeedMonitor.LevelsText(pawn)})");
+                return;
+            }
+
+            if (paused.need == QueuedOrderPauseLabel)
+            {
+                queuedOrderHoldLogged.Remove(pawn);
+                Logger.Message($"{pawn.LabelShort}: the player's queued order is done, resuming sweep ({order.WorkGiverDef.defName})");
+                Logger.Order($"ORDER {OrderIdFor(pawn)} resumed - queued order done: {pawn.LabelShort} ({NeedMonitor.LevelsText(pawn)})");
                 return;
             }
 
@@ -8491,7 +8744,7 @@ namespace DoNotBeLazy.Components
                 if (order.FinishUft != null && order.FinishUft.Destroyed)
                 {
                     RemoveSweep(pawn, order.FinishUft.workLeft <= 0.5f
-                        ? "finished (product made)"
+                        ? "finished (product made, by this pawn or another who took the item while it waited)"
                         : "the item was destroyed or cancelled before it was finished");
                     return;
                 }
@@ -8560,6 +8813,11 @@ namespace DoNotBeLazy.Components
                 {
                     billJob = scanner.JobOnThing(pawn, order.WorkstationTarget, true);
                 }
+                // Section 82: a parked bill is not proof that nothing can be done.
+                if (billJob == null && order.WorkstationTarget is Building && !FinishPending(order))
+                {
+                    billJob = AskUnparked(scanner, pawn, order);
+                }
                 Job resumeJob = WrapForVehicleStuffing(pawn, billJob, order.WorkGiverDef, order.WorkstationTarget);
                 if (resumeJob != null)
                 {
@@ -8568,6 +8826,11 @@ namespace DoNotBeLazy.Components
                     {
                         order.BillLoadId = adopted;
                     }
+                }
+                // Section 82: no retries where no bill can be done.
+                if (!neverEndOrder && TryReleaseNoBill(pawn, order, resumeJob))
+                {
+                    return;
                 }
                 if (resumeJob == null)
                 {
@@ -9238,10 +9501,49 @@ namespace DoNotBeLazy.Components
             }
             else if (!(order.WorkstationTarget is IBillGiver billGiver)
                 || billGiver.BillStack == null
-                || !billGiver.BillStack.AnyShouldDoNow)
+                || (!billGiver.BillStack.AnyShouldDoNow && !FinishPending(order)))
             {
                 RemoveSweep(pawn, $"no bills left at {station}");
                 return;
+            }
+
+            // Section 78 (Q214.1-A, settled 2026-12-21): a bench with no power (its own,
+            // or a solar flare, which makes CompPowerTrader.PowerOn false through
+            // PowerNet) releases the pawn from the order. The try is not counted; the
+            // bench remembers the order and PollPowerRelease assigns a pawn by the
+            // always-use rules when power returns. The scanner power pause is separate.
+            if (!VehicleCompat.IsPersistentTargetWork(order.WorkGiverDef)
+                && order.WorkstationTarget is IBillGiver powerGiver
+                && order.WorkstationTarget is Building_WorkTable powerBench
+                && !powerBench.Destroyed && powerBench.Spawned
+                && !powerBench.CanWorkWithoutPower
+                && !powerGiver.CurrentlyUsableForBills())
+            {
+                CompPowerTrader benchPower = powerBench.TryGetComp<CompPowerTrader>();
+                if (benchPower != null && !benchPower.PowerOn)
+                {
+                    ReleaseForPower(pawn, order, map.gameConditionManager.ElectricityDisabled(map)
+                        ? "electricity cut by a game condition such as a solar flare" : "the bench has no power");
+                    return;
+                }
+            }
+
+            // Section 80: a finish order whose item or bench another pawn holds waits like
+            // section 33 (unbounded, retry clock, one line per quiet period); not counted.
+            if (!VehicleCompat.IsPersistentTargetWork(order.WorkGiverDef) && FinishPending(order))
+            {
+                string finishWhy = FinishRefusalText(pawn, order, out Pawn finishHolder);
+                if (finishHolder != null)
+                {
+                    int waitNow = Find.TickManager.TicksGame;
+                    workstationRetryAt[pawn] = waitNow + WorkstationRetryTicks;
+                    if (!heldBenchLogAt.TryGetValue(order, out int waitQuiet) || waitNow >= waitQuiet)
+                    {
+                        heldBenchLogAt[order] = waitNow + UncountedLogQuietTicks;
+                        Logger.Message($"{pawn.LabelShort}: finish order at {station} held back - {finishWhy}; try not counted, asking again in {WorkstationRetryTicks} ticks ({order.WorkGiverDef.defName})");
+                    }
+                    return;
+                }
             }
 
             // Section 32. For vehicle loading, say why Vehicle Framework had
@@ -9291,10 +9593,16 @@ namespace DoNotBeLazy.Components
             failures++;
             if (failures >= MaxConsecutiveFailures)
             {
-                RemoveSweep(pawn, $"{station} gave no job {failures} times running" + (refusal != null ? $" ({refusal})" : ""));
+                // Logging only: why each bill and the bench gave this pawn no job (SweepManager.AlwaysUse.cs).
+                string benchWhy = LogBenchGaveNoJob(pawn, order, $"the order ends, {failures} tries in a row gave no job");
+                RemoveSweep(pawn, $"{station} gave no job {failures} times running" + (benchWhy != null ? ": " + benchWhy : "") + (refusal != null ? $" ({refusal})" : ""));
                 return;
             }
 
+            if (failures == 1)
+            {
+                LogBenchGaveNoJob(pawn, order, "first failed try of a run");
+            }
             consecutiveFailures[pawn] = failures;
             workstationRetryAt[pawn] = Find.TickManager.TicksGame + WorkstationRetryTicks;
             Logger.Message($"{pawn.LabelShort}: no job at {station} (try {failures}), asking again in {WorkstationRetryTicks} ticks" + (refusal != null ? $" - {refusal}" : ""));

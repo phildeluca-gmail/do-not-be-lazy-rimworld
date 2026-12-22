@@ -166,6 +166,12 @@ namespace DoNotBeLazy.Components
                         {
                             // Section 33: one line when a need is served.
                             sweepManager.NoteNeedsServed(pawn);
+                            // Section 81: the player's queued order goes first;
+                            // every force step below would cut it off or clear it.
+                            if (sweepManager.QueuedWorkGoesFirst(pawn))
+                            {
+                                continue;
+                            }
                             sweepManager.TryForceRestIfStuck(pawn);
                             // Section 21, added 2026-09-28: retries a stuck
                             // Food pause the same way TryForceRestIfStuck

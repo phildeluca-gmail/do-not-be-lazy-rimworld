@@ -68,6 +68,12 @@ namespace DoNotBeLazy.Patches
             // the job is pooled by then and vanilla's replacement job is
             // normally the SAME object (the pool is last in, first out).
             public bool wasOrderJob;
+            // Section 81: the ended job was stamped as this mod's (need job, meal,
+            // given-back job, order step), read before the job is pooled.
+            public bool wasModIssued;
+            // Section 81: the ended job was a player's queued order (or its
+            // finalizer), read before the job is pooled.
+            public bool wasFromQueue;
             public int loadID;
             public JobDef def;
             // 2026-12-19, section 75: what the order's job was and why it
@@ -95,9 +101,16 @@ namespace DoNotBeLazy.Patches
                 automaticResponse = holdsOrder ? SweepManager.AutomaticResponseName(cur) : null,
                 benchInfo = holdsOrder ? SweepManager.BenchJobInfo(cur) : null,
                 wasOrderJob = holdsOrder && manager.IsLiveOrderJob(holder, cur),
+                wasModIssued = holdsOrder && SweepManager.IsModIssued(cur),
+                wasFromQueue = holdsOrder && manager.StartedFromQueue(holder, cur),
                 loadID = cur != null ? cur.loadID : -1,
                 def = cur?.def
             };
+            // Section 81: may give a held priority mark back before the next job is chosen.
+            if (holdsOrder)
+            {
+                manager.NoteJobEnding(holder, cur, condition);
+            }
             if (__state.wasOrderJob && condition != JobCondition.Succeeded && !SweepManager.IsBeingAssigned(holder))
             {
                 __state.endDetail = SweepManager.DescribeOrderJobEnd(holder, cur, __instance.curDriver, condition, out __state.supersededBy);
@@ -121,6 +134,9 @@ namespace DoNotBeLazy.Patches
             }
 
             SweepManager sweepManager = map.GetComponent<SweepManager>();
+
+            // Section 81: before anything reads the pawn's new job.
+            sweepManager?.NoteQueueFinalizer(pawn, __state.loadID, __state.wasFromQueue);
 
             // cheap early-out: EndCurrentJob fires for every pawn on the map
             // and almost none of them are sweeping. Notify_JobEnded does the
@@ -160,6 +176,19 @@ namespace DoNotBeLazy.Patches
                 sweepManager.Notify_JobEndDiscarded(pawn, endedJob, condition);
                 sweepManager.NoteEndedDuringHandOut(pawn, __state.loadID, condition);
                 return;
+            }
+
+            // Section 81: vanilla's EndCurrentJob copies playerForced onto the finalizer
+            // job of the job that ended (the haul that returns a read book, baby care)
+            // and starts it with no job giver. A finalizer of a job this mod issued is
+            // ours, not a player's order. Player orders always start from the queue
+            // (ThinkNode_QueuedJob passes itself as the giver), so a null giver cannot
+            // be one.
+            Job nowOn = pawn.jobs?.curJob;
+            if ((__state.wasModIssued || __state.wasOrderJob) && nowOn != null && nowOn.playerForced
+                && nowOn.jobGiver == null && nowOn.loadID != __state.loadID && !SweepManager.IsModIssued(nowOn))
+            {
+                SweepManager.NoteModIssued(nowOn);
             }
 
             sweepManager.Notify_JobEnded(pawn, condition, endedJob, __state.playerInterruptedForced, __state.automaticResponse, __state.wasOrderJob, __state.loadID, __state.def, __state.endDetail, __state.supersededBy);

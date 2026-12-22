@@ -29,6 +29,9 @@ namespace DoNotBeLazy.Core
             // installed - see Patches/BedrollLoopPatch.
             Patches.BedrollLoopPatch.TryPatch(harmony);
 
+            // dnbl-architecture.md section 76; hand-applied in its own try.
+            Patches.AlwaysUseInspectPatch.TryPatch(harmony);
+
             Logger.Message("Harmony patches applied.");
 
             // Kill switch state, once at load - dnbl-architecture.md

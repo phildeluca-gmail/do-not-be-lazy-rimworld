@@ -79,6 +79,14 @@ namespace DoNotBeLazy.Components
         // Not before this tick may the same pawn be taken off an order for the same bench.
         private readonly Dictionary<Thing, KeyValuePair<Pawn, int>> alwaysUseBorrowNotBefore = new Dictionary<Thing, KeyValuePair<Pawn, int>>();
 
+        // Section 78 (Q214.1-A). Saved. Benches whose * order was released because the bench
+        // had no power. When power is back PollPowerRelease picks a pawn with the always-use
+        // picker. A flagged bench is not listed: its own check serves it.
+        private List<Thing> powerReleasedBenches = new List<Thing>();
+        // Parallel to powerReleasedBenches (saved as dnblPowerReleasedFinish): the unfinished item of
+        // a "Finish this" order that was released, or null for an ordinary bench order.
+        private List<Thing> powerReleasedFinish = new List<Thing>();
+
         public bool IsAlwaysUse(Thing bench)
         {
             return bench != null && alwaysUseBenches.Contains(bench);
@@ -121,10 +129,13 @@ namespace DoNotBeLazy.Components
                 }
             }
             alwaysUseBenches.Clear();
+            powerReleasedBenches.Clear();
+            powerReleasedFinish.Clear();
         }
 
         private void ExposeAlwaysUse()
         {
+            ExposePowerRelease();
             bool saving = Scribe.mode == LoadSaveMode.Saving;
             if (saving)
             {
@@ -147,8 +158,297 @@ namespace DoNotBeLazy.Components
             }
         }
 
+        // ---- Section 78 (Q214.1-A, settled 2026-12-21): a bench without power releases its pawn ----
+        // User: "I want the pawn to leave the table, go get something else. When the electricity
+        // returns, the table should assign to a pawn as normal for the rules of assigning
+        // always-use table jobs." The released pawn is free (its queued orders start). The bench
+        // remembers the order, flagged or not, and PollPowerRelease picks with PickWorker.
+
+        // Called from WorkstationHadNoJob when the bench has no power. The try is not counted.
+        private void ReleaseForPower(Pawn pawn, SweepOrder order, string cause)
+        {
+            Thing bench = order.WorkstationTarget;
+            bool flagged = IsAlwaysUse(bench);
+            // A "Finish this" order comes back as a finish order for the same item, not as a bench order.
+            Thing finish = order.FinishUft != null && !order.FinishUft.Destroyed ? order.FinishUft : null;
+            bool added = false;
+            if (!flagged && !PowerReleaseHas(bench, finish))
+            {
+                powerReleasedBenches.Add(bench);
+                powerReleasedFinish.Add(finish);
+                added = true;
+            }
+            Logger.Order($"POWER-RELEASE: {pawn.LabelShort} released from the {order.WorkGiverDef.defName} {(finish != null ? "finish order" : "order")} at {BenchText(bench)} - {cause}; "
+                + (flagged ? "the bench is flagged always use, so its own check assigns a pawn when power returns"
+                    : added ? (finish != null ? "the bench remembers the finish order and sends a pawn to finish the item when power returns"
+                        : "the bench remembers the order and assigns a pawn by the always-use rules when power returns")
+                    : "the bench already remembers the order"));
+            consecutiveFailures.Remove(pawn);
+            workstationRetryAt.Remove(pawn);
+            // Not a failed pick: a flagged bench losing power soon after a pick must not back off (review 2026-12-21).
+            alwaysUsePickTick.Remove(bench);
+            RemoveSweep(pawn, $"{bench.LabelShort} has no power ({cause}); pawn released, the bench is assigned again when power returns");
+        }
+
+        private bool PowerReleaseHas(Thing bench, Thing finish)
+        {
+            for (int i = 0; i < powerReleasedBenches.Count; i++)
+            {
+                if (powerReleasedBenches[i] == bench && (i < powerReleasedFinish.Count ? powerReleasedFinish[i] : null) == finish)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Every poll interval, only while a bench is remembered. Once per drop or assignment the
+        // lines are written by the always-use code (assign, waiting) or here (dropped).
+        private void PollPowerRelease()
+        {
+            if (powerReleasedBenches.Count == 0 || Find.TickManager.TicksGame % AlwaysUsePollTicks != 0)
+            {
+                return;
+            }
+            while (powerReleasedFinish.Count < powerReleasedBenches.Count)
+            {
+                powerReleasedFinish.Add(null);
+            }
+            for (int i = powerReleasedBenches.Count - 1; i >= 0; i--)
+            {
+                if (i >= powerReleasedBenches.Count)
+                {
+                    continue;
+                }
+                Thing bench = powerReleasedBenches[i];
+                Thing finish = powerReleasedFinish[i];
+                try
+                {
+                    string drop = PowerReleaseCheck(bench, finish);
+                    if (drop != null)
+                    {
+                        powerReleasedBenches.RemoveAt(i);
+                        powerReleasedFinish.RemoveAt(i);
+                        if (bench != null && !IsAlwaysUse(bench) && !powerReleasedBenches.Contains(bench))
+                        {
+                            ForgetAlwaysUse(bench);
+                        }
+                        Logger.Order($"POWER-RELEASE dropped: {(bench == null ? "a bench that is gone" : BenchText(bench))}{(finish != null ? " (finish order)" : "")} - {drop}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // as the flagged path: wait before the next try, so a throwing check warns once per back-off
+                    if (finish != null)
+                    {
+                        powerFinishBackoff[finish] = Find.TickManager.TicksGame + AlwaysUseBackoffTicks;
+                    }
+                    else if (bench != null)
+                    {
+                        alwaysUseBackoffUntil[bench] = Find.TickManager.TicksGame + AlwaysUseBackoffTicks;
+                    }
+                    Logger.Warning($"POWER-RELEASE check failed: {ex}");
+                }
+            }
+        }
+
+        // Returns the reason the memory is dropped, or null to keep it (still waiting for power,
+        // or power is back and nobody was picked yet, in which case PickWorker said why once).
+        private string PowerReleaseCheck(Thing bench, Thing finish)
+        {
+            if (bench == null || bench.Destroyed)
+            {
+                return "the bench was destroyed";
+            }
+            if (!bench.Spawned || bench.Map != map)
+            {
+                return "the bench was minified or is no longer on this map";
+            }
+            if (!(bench is IBillGiver giver) || giver.BillStack == null)
+            {
+                return "it is not a bill bench";
+            }
+            if (IsAlwaysUse(bench))
+            {
+                return "the bench is flagged always use, which assigns it from now on";
+            }
+            var uft = finish as UnfinishedThing;
+            if (finish != null && (uft == null || uft.Destroyed || !uft.SpawnedOrAnyParentSpawned))
+            {
+                return "the unfinished item is gone";
+            }
+            if (uft != null && uft.workLeft <= 0.5f)
+            {
+                return "the unfinished item was finished";
+            }
+            if (finish == null && !giver.BillStack.AnyShouldDoNow)
+            {
+                return "no bill is due now (the bills are done)";
+            }
+            if (!CanBeWorkedOrRefuelled(bench, giver))
+            {
+                return null; // still no power (or broken, or no fuel): wait, no repeat line
+            }
+            int now = Find.TickManager.TicksGame;
+            if (uft != null)
+            {
+                // Another order on the bench does not matter; only an order finishing this same item does.
+                if (FinishOrderOn(uft))
+                {
+                    return "power is back and a pawn already holds a finish order on the item";
+                }
+                if (powerFinishBackoff.TryGetValue(uft, out int finishUntil) && now < finishUntil)
+                {
+                    return null; // its own back-off: never starves the bench's ordinary entry
+                }
+                powerFinishBackoff.Remove(uft);
+                // Only pawns the always-use rules clear; manual: true lifts the idle-pawn rule of the
+                // automatic mode and writes no line when nobody is found. An empty list would mean everyone.
+                WorkGiverDef finishGiver = WorkGiverFor(bench);
+                var free = new List<Pawn>();
+                foreach (Pawn p in AlwaysUsePool())
+                {
+                    // Not a pawn eating, tending or otherwise protected: asked again on the next try.
+                    Job busy = p.CurJob;
+                    if (busy != null && (busy.def == JobDefOf.Ingest || IsProtectedFromNeedInterrupt(busy, p)))
+                    {
+                        continue;
+                    }
+                    if (finishGiver != null && AlwaysUseBlock(p, finishGiver) == null)
+                    {
+                        free.Add(p);
+                    }
+                }
+                if (free.Count > 0 && UnfinishedFinisher.TryOrder(uft, free, true, out string why))
+                {
+                    return "power is back and a pawn was sent to finish the item (" + why + ")";
+                }
+                powerFinishBackoff[uft] = now + AlwaysUseBackoffTicks;
+                return null;
+            }
+            var drafted = new List<Pawn>();
+            if (BenchServed(bench, giver, drafted))
+            {
+                return "power is back and another pawn already holds the bench with an order";
+            }
+            if (alwaysUseBackoffUntil.TryGetValue(bench, out int until) && now < until)
+            {
+                return null;
+            }
+            alwaysUseBackoffUntil.Remove(bench);
+            PickWorker(bench, giver, "power returned after the bench's order was released");
+            if (drafted.Count > 0)
+            {
+                HandBenchOver(bench, drafted); // a drafted holder's order ends once another pawn really holds the bench
+            }
+            if (BenchServed(bench, giver, new List<Pawn>()))
+            {
+                return "power is back and a pawn was assigned (see the ALWAYS-USE assign line)";
+            }
+            return null;
+        }
+
+        // Own back-off of a remembered finish order (not saved), so a failing finish entry never
+        // holds back the bench's ordinary entry.
+        private readonly Dictionary<Thing, int> powerFinishBackoff = new Dictionary<Thing, int>();
+
+        private bool FinishOrderOn(UnfinishedThing uft)
+        {
+            foreach (KeyValuePair<Pawn, SweepOrder> kv in activeSweeps)
+            {
+                if (kv.Value.FinishUft == uft)
+                {
+                    return true;
+                }
+            }
+            foreach (KeyValuePair<Pawn, List<SweepOrder>> kv in queuedOrders)
+            {
+                if (kv.Value.Exists(o => o.FinishUft == uft))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // The work giver that serves this bench, found as AdoptFinishOrder finds it.
+        private static WorkGiverDef WorkGiverFor(Thing bench)
+        {
+            foreach (WorkGiverDef d in DefDatabase<WorkGiverDef>.AllDefsListForReading)
+            {
+                if (d.fixedBillGiverDefs != null && d.fixedBillGiverDefs.Contains(bench.def) && d.Worker is WorkGiver_Scanner)
+                {
+                    return d;
+                }
+            }
+            return null;
+        }
+
+        // True for a powered work table that cannot work without power and has none now.
+        private static bool BenchHasNoPower(Thing bench)
+        {
+            return bench is Building_WorkTable wt && bench is IBillGiver giver && !bench.Destroyed && bench.Spawned
+                && !wt.CanWorkWithoutPower && !giver.CurrentlyUsableForBills()
+                && bench.TryGetComp<CompPowerTrader>() is CompPowerTrader power && !power.PowerOn;
+        }
+
+        private void ExposePowerRelease()
+        {
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                while (powerReleasedFinish.Count < powerReleasedBenches.Count)
+                {
+                    powerReleasedFinish.Add(null);
+                }
+                // an item that is gone must not be saved as null, which would read as a whole-bench order
+                for (int i = powerReleasedBenches.Count - 1; i >= 0; i--)
+                {
+                    Thing f = powerReleasedFinish[i];
+                    if (powerReleasedBenches[i] == null || powerReleasedBenches[i].Destroyed || (f != null && f.Destroyed))
+                    {
+                        powerReleasedBenches.RemoveAt(i);
+                        powerReleasedFinish.RemoveAt(i);
+                    }
+                }
+                if (powerReleasedBenches.Count == 0)
+                {
+                    return; // no node, so old and new saves read alike
+                }
+            }
+            Scribe_Collections.Look(ref powerReleasedBenches, "dnblPowerReleasedBenches", LookMode.Reference);
+            Scribe_Collections.Look(ref powerReleasedFinish, "dnblPowerReleasedFinish", LookMode.Reference);
+            if (powerReleasedBenches == null)
+            {
+                powerReleasedBenches = new List<Thing>();
+            }
+            if (powerReleasedFinish == null)
+            {
+                powerReleasedFinish = new List<Thing>(); // a save made before finish orders were remembered
+            }
+            if (Scribe.mode == LoadSaveMode.PostLoadInit)
+            {
+                while (powerReleasedFinish.Count < powerReleasedBenches.Count)
+                {
+                    powerReleasedFinish.Add(null);
+                }
+                for (int i = powerReleasedBenches.Count - 1; i >= 0; i--)
+                {
+                    if (powerReleasedBenches[i] == null || powerReleasedBenches[i].Destroyed)
+                    {
+                        powerReleasedBenches.RemoveAt(i);
+                        powerReleasedFinish.RemoveAt(i);
+                    }
+                }
+                if (powerReleasedFinish.Count > powerReleasedBenches.Count)
+                {
+                    powerReleasedFinish.RemoveRange(powerReleasedBenches.Count, powerReleasedFinish.Count - powerReleasedBenches.Count);
+                }
+            }
+        }
+
         private void PollAlwaysUse()
         {
+            PollPowerRelease();
             if (alwaysUseBorrowed.Count > 0 && Find.TickManager.TicksGame % 30 == 0)
             {
                 try { CheckBorrowedWorkers(); }
@@ -209,6 +509,11 @@ namespace DoNotBeLazy.Components
             // A drafted worker's does not (207.6-B): it is collected here and ended
             // only once another pawn really holds the bench.
             var draftedHolders = new List<Pawn>();
+            // Section 82: complete bills hold nobody.
+            if (!giver.BillStack.AnyShouldDoNow)
+            {
+                ReleaseWhenBillsDone(bench);
+            }
             if (BenchServed(bench, giver, draftedHolders))
             {
                 alwaysUseReason.Remove(bench);
@@ -345,8 +650,8 @@ namespace DoNotBeLazy.Components
                 return;
             }
             alwaysUseBackoffUntil[bench] = now + AlwaysUseBackoffTicks;
-            SetAlwaysUseReason(bench, "no free pawn was given a job on the bench (ingredients or fuel missing, a bill's pawn, slave or skill limit, or unreachable)", $"{asked} free pawn(s) asked, none got a job; passed over: {passedAll}");
             LogDueBillReasons(bench, giver, workGivers, pool, true);
+            SetAlwaysUseReason(bench, WhyNobodyGotAJob(bench), $"{asked} free pawn(s) asked, none got a job; passed over: {passedAll}");
         }
 
         // One work giver of the bench: rank the free pawns, ask each quietly, and give
@@ -540,6 +845,15 @@ namespace DoNotBeLazy.Components
                 {
                     alwaysUseSkipUntil[pawn] = now + AlwaysUseBackoffTicks;
                     next = $"another worker is picked when a bill is due, not {pawn.LabelShort} for {AlwaysUseBackoffTicks} ticks";
+                }
+                else if (reason.Contains("no bill can be done"))
+                {
+                    // section 82: not the pawn's fault; only a release right after a pick makes the bench wait
+                    if (quick)
+                    {
+                        alwaysUseBackoffUntil[bench] = now + AlwaysUseBackoffTicks;
+                    }
+                    next = quick ? $"the bench is looked at again in {AlwaysUseBackoffTicks} ticks" : "a worker is picked when a bill can be done";
                 }
                 else if (quick && PawnValidator.CanSweep(pawn, ending.WorkGiverDef) && pawn.Map == map
                     && bench is IBillGiver giver && giver.BillStack != null && giver.BillStack.AnyShouldDoNow)
@@ -779,7 +1093,7 @@ namespace DoNotBeLazy.Components
 
         // key: the reason without stack counts, pawn counts and the checked pawn's name,
         // which differ on nearly every check; left null when the reason has none.
-        private string WhyBillGotNoWorker(Thing bench, Bill bill, List<WorkGiverDef> workGivers, List<Pawn> pool, bool searchIngredients, ref string key)
+        private string WhyBillGotNoWorker(Thing bench, Bill bill, List<WorkGiverDef> workGivers, List<Pawn> pool, bool searchIngredients, ref string key, Pawn onlyPawn = null)
         {
             WorkGiverDef wg = workGivers.Find(w => bill.recipe.requiredGiverWorkType == null || bill.recipe.requiredGiverWorkType == w.workType);
             if (wg == null)
@@ -802,6 +1116,13 @@ namespace DoNotBeLazy.Components
             if (bill is Bill_ProductionWithUft uftBill && uftBill.BoundUft != null)
             {
                 Pawn bound = uftBill.BoundWorker;
+                if (onlyPawn != null)
+                {
+                    // Reasons for one ordered pawn: no pick policy, no borrow note.
+                    return bound == onlyPawn
+                        ? $"bound to {onlyPawn.LabelShort}'s own unfinished item, which {onlyPawn.LabelShort} could not take (reservation, forbidden or unreachable)"
+                        : $"bound to {(bound == null ? "a missing pawn" : bound.LabelShort + "'s")} unfinished item, and only that maker may finish it";
+                }
                 string why = bound == null || bound.Dead ? "its worker is gone"
                     : bound.Drafted ? $"{bound.LabelShort} is drafted"
                     : AlwaysUseBlock(bound, wg) is string blocked ? $"{bound.LabelShort} {blocked}"
@@ -813,11 +1134,18 @@ namespace DoNotBeLazy.Components
 
             // Free pawns first; a bill with no free pawn is the bench line's reason.
             var free = new List<Pawn>();
-            foreach (Pawn p in pool)
+            if (onlyPawn != null)
             {
-                if (AlwaysUseBlock(p, wg) == null)
+                free.Add(onlyPawn); // the ordered pawn is asked about whatever the pick policy says
+            }
+            else
+            {
+                foreach (Pawn p in pool)
                 {
-                    free.Add(p);
+                    if (AlwaysUseBlock(p, wg) == null)
+                    {
+                        free.Add(p);
+                    }
                 }
             }
             if (free.Count == 0)
@@ -963,6 +1291,10 @@ namespace DoNotBeLazy.Components
             if (!activeSweeps.ContainsKey(maker) && !queuedOrders.ContainsKey(maker))
             {
                 return "is not on a * order";
+            }
+            if (alwaysUseBorrowed.ContainsKey(maker))
+            {
+                return "is already taken off an order for another bench";
             }
             string other = AlwaysUseBlock(maker, wg, true);
             if (other != null)
@@ -1482,6 +1814,219 @@ namespace DoNotBeLazy.Components
             loadedBorrowPawns = null;
             loadedBorrowBenches = null;
             loadedBorrowBills = null;
+        }
+
+
+        // ---- Why a bench order got no job (2026-12-20) ----
+        // User: the order ended "fabrication bench gave no job 8 times running" and the log did
+        // not say why. Logging only: called from WorkstationHadNoJob on the first failed try of a
+        // run and when the limit ends the order. Reads state only. It calls vanilla
+        // WorkGiver_DoBill.TryFindBestBillIngredients (static; verified to write no bill field and
+        // reserve nothing: the ingredient search cooldown is set in StartOrResumeBillJob, not
+        // there) and clears JobFailReason, which only float menus read. Bill.BoundWorker, read
+        // as vanilla reads it every frame, may drop a stale link to an unfinished item.
+
+        // Names of game conditions on the map and the world (a solar flare is a map condition).
+        private List<GameCondition> ActiveConditionsHere(out bool electricityOff)
+        {
+            var found = new List<GameCondition>();
+            electricityOff = map.gameConditionManager.ElectricityDisabled(map);
+            for (GameConditionManager m = map.gameConditionManager; m != null; m = m.Parent)
+            {
+                foreach (GameCondition c in m.ActiveConditions)
+                {
+                    if (!found.Contains(c))
+                    {
+                        found.Add(c);
+                    }
+                }
+            }
+            return found;
+        }
+
+        // The bench's own state. mainReason is the short text for an ending ("no power, solar flare"), null when usable.
+        private string BenchStateText(Thing bench, IBillGiver giver, Pawn pawn, out string mainReason)
+        {
+            var problems = new List<string>();
+            var notes = new List<string>();
+            List<GameCondition> conditions = ActiveConditionsHere(out bool electricityOff);
+
+            if (bench.Destroyed || !bench.Spawned)
+            {
+                problems.Add("destroyed or not on the map");
+            }
+            else
+            {
+                if (bench.IsBurning())
+                {
+                    problems.Add("on fire");
+                }
+                if (bench.IsForbidden(pawn))
+                {
+                    problems.Add("forbidden");
+                }
+                if (!giver.CurrentlyUsableForBills())
+                {
+                    int before = problems.Count;
+                    bool needsPower = !(bench is Building_WorkTable wt) || !wt.CanWorkWithoutPower;
+                    CompPowerTrader power = bench.TryGetComp<CompPowerTrader>();
+                    if (needsPower && power != null && !power.PowerOn)
+                    {
+                        problems.Add("no power");
+                        if (electricityOff)
+                        {
+                            foreach (GameCondition c in conditions)
+                            {
+                                if (c.ElectricityDisabled)
+                                {
+                                    problems.Add(c.Label);
+                                }
+                            }
+                        }
+                    }
+                    CompFlickable flick = bench.TryGetComp<CompFlickable>();
+                    if (flick != null && !flick.SwitchIsOn)
+                    {
+                        problems.Add("switched off");
+                    }
+                    CompBreakdownable breakdown = bench.TryGetComp<CompBreakdownable>();
+                    if (breakdown != null && breakdown.BrokenDown)
+                    {
+                        problems.Add("broken down");
+                    }
+                    CompRefuelable fuel = bench.TryGetComp<CompRefuelable>();
+                    if (fuel != null && !fuel.HasFuel)
+                    {
+                        problems.Add("out of fuel");
+                    }
+                    if (problems.Count == before)
+                    {
+                        problems.Add("unusable for bills (vanilla says no; the cause was not identified)");
+                    }
+                }
+                try
+                {
+                    if (!pawn.CanReach(bench, PathEndMode.InteractionCell, Danger.Deadly))
+                    {
+                        problems.Add($"not reachable for {pawn.LabelShort}");
+                    }
+                }
+                catch (Exception)
+                {
+                    notes.Add("reachability could not be checked");
+                }
+                var holders = new List<string>();
+                List<ReservationManager.Reservation> reservations = map.reservationManager.ReservationsReadOnly;
+                for (int i = 0; i < reservations.Count; i++)
+                {
+                    if (reservations[i].Target.Thing == bench && reservations[i].Claimant != pawn && !holders.Contains(reservations[i].Claimant.LabelShort))
+                    {
+                        holders.Add(reservations[i].Claimant.LabelShort);
+                    }
+                }
+                if (holders.Count > 0)
+                {
+                    notes.Add("reserved by " + string.Join(", ", holders.ToArray()) + " (a * order's job reserves it past them, so this alone does not refuse)");
+                }
+            }
+
+            mainReason = problems.Count == 0 ? null : string.Join(", ", problems.ToArray());
+            var names = new List<string>();
+            foreach (GameCondition c in conditions)
+            {
+                names.Add(c.LabelCap);
+            }
+            return (problems.Count == 0 ? "usable now" : "NOT usable or not takeable: " + mainReason)
+                + (notes.Count == 0 ? "" : "; " + string.Join("; ", notes.ToArray()))
+                + "; game conditions on this map: " + (names.Count == 0 ? "none" : string.Join(", ", names.ToArray()));
+        }
+
+        // Why a bill that is not due gives no job, from vanilla's own flags.
+        private static string NotDueText(Bill bill)
+        {
+            if (bill.suspended)
+            {
+                return "suspended";
+            }
+            if (bill is Bill_Production p)
+            {
+                if (p.paused)
+                {
+                    return "paused (do-until limit reached or its stockpile condition)";
+                }
+                if (p.repeatMode == BillRepeatModeDefOf.RepeatCount)
+                {
+                    return p.repeatCount <= 0 ? "count reached (0 left to make)" : "not due now";
+                }
+                if (p.repeatMode == BillRepeatModeDefOf.TargetCount)
+                {
+                    return "target count already met";
+                }
+            }
+            return "not due now (vanilla ShouldDoNow is false)";
+        }
+
+        // One bench line, then one line per bill, for the pawn holding the order. Returns the
+        // bench's main reason for the ending text (null when the bench is fine).
+        private string LogBenchGaveNoJob(Pawn pawn, SweepOrder order, string moment)
+        {
+            string mainReason = null;
+            try
+            {
+                Thing bench = order.WorkstationTarget;
+                string id = OrderIdFor(pawn);
+                if (bench == null || !(bench is IBillGiver giver) || giver.BillStack == null)
+                {
+                    return null;
+                }
+                string benchText = $"{bench.LabelShort} at {bench.Position} [{(map?.Parent == null ? "map " + map?.Index : map.Parent.LabelCap.ToString())}]";
+                if (FinishPending(order))
+                {
+                    // Section 80: a finish order is refused by FinishUftJobFor's own tests, not by the bill's pick rules.
+                    string finishWhy = FinishRefusalText(pawn, order, out Pawn finishHolder)
+                        ?? "no test in FinishUftJobFor refused it now (the bench's own job giver returned nothing)";
+                    Logger.Order($"ORDER {id} no-job finish ({moment}): {pawn.LabelShort}, {benchText}: {finishWhy}");
+                    return finishWhy;
+                }
+                string state;
+                try { state = BenchStateText(bench, giver, pawn, out mainReason); }
+                catch (Exception ex) { state = "state could not be worked out (" + ex.GetType().Name + ")"; }
+                Logger.Order($"ORDER {id} no-job bench ({moment}): {pawn.LabelShort}, {benchText}: {state}");
+
+                var workGivers = new List<WorkGiverDef> { order.WorkGiverDef };
+                foreach (Bill bill in giver.BillStack.Bills)
+                {
+                    string reason;
+                    string key = null;
+                    try
+                    {
+                        if (bill.recipe.requiredGiverWorkType != null && bill.recipe.requiredGiverWorkType != order.WorkGiverDef.workType)
+                        {
+                            reason = $"belongs to work type {bill.recipe.requiredGiverWorkType.defName}, not this order's {order.WorkGiverDef.workType?.defName}";
+                        }
+                        else if (!bill.ShouldDoNow())
+                        {
+                            reason = NotDueText(bill);
+                        }
+                        else
+                        {
+                            reason = WhyBillGotNoWorker(bench, bill, workGivers, new List<Pawn> { pawn }, mainReason == null, ref key, pawn)
+                                ?? (mainReason == null ? "reason could not be determined"
+                                    : "due; the bench itself is the reason (ingredients not checked)");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        reason = "reason could not be determined (" + ex.GetType().Name + ")";
+                    }
+                    Logger.Order($"ORDER {id} no-job bill ({moment}): {pawn.LabelShort}, {benchText}, bill {bill.Label}: {reason}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"no-job reasons failed for {pawn?.LabelShort}: {ex}");
+            }
+            return mainReason;
         }
 
         private void DropAlwaysUse(Thing bench, string why)

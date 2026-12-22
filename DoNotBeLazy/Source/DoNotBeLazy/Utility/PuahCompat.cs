@@ -86,7 +86,7 @@ namespace DoNotBeLazy.Utility
             }
 
             coexistenceWarned = true;
-            Core.Logger.Warning("Pick Up And Haul is also active - both mods intercept haul jobs and may overlap. See dnbl-architecture.md section 18.");
+            Core.Logger.Warning("Pick Up And Haul is also active - both mods intercept haul jobs and may overlap.");
         }
 
         // With the substitution in place, PUAH's own entry and the vanilla

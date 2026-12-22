@@ -733,7 +733,7 @@ namespace DoNotBeLazy.Jobs
             Toil carryToCell = Toils_Haul.CarryHauledThingToCell(TargetIndex.B);
             Toil carryToContainer = Toils_Haul.CarryHauledThingToContainer();
             GuardCarriedThing(carryToCell);
-            GuardCarriedThing(carryToContainer);
+            GuardCarriedThing(carryToContainer, needsTargetThing: true);
             Toil finishCell = FinishDeliveryToil(deliver);
             Toil finishContainer = FinishDeliveryToil(deliver);
 
@@ -1425,11 +1425,13 @@ namespace DoNotBeLazy.Jobs
         // Section 70. True when this is a fixed-destination trip and its
         // destination (transport pod, vehicle) is destroyed, despawned or on
         // another map. A launched pod is Destroyed by CompLaunchable.TryLaunch.
+        // A null target counts as gone: a pod destroyed before a save loads
+        // back as no target at all.
         private bool FixedTargetGone()
         {
             Thing target = fixedTarget.Thing;
-            return job != null && job.haulMode == HaulMode.ToContainer && target != null
-                && (target.Destroyed || !target.Spawned || target.Map != pawn.Map);
+            return job != null && job.haulMode == HaulMode.ToContainer
+                && (target == null || target.Destroyed || !target.Spawned || target.Map != pawn.Map);
         }
 
         // Section 70. Once per job: everything carried goes to storage, the
@@ -1445,7 +1447,9 @@ namespace DoNotBeLazy.Jobs
             fixedTargetGoneNoted = true;
             Thing gone = fixedTarget.Thing;
             toStorage.UnionWith(carried);
-            int dropped = DropQueuedJobsFor(pawn, gone);
+            // A null target must not match every queued job with no thing
+            // target: only our own container trips that lost theirs.
+            int dropped = gone == null ? DropQueuedTargetlessTrips(pawn) : DropQueuedJobsFor(pawn, gone);
             string label = gone?.LabelShort ?? "the target";
             Logger.Always($"{Logger.Who(pawn)}: {label} left the map ({where}) - taking {carried.Count} carried stack(s) to storage, dropped {dropped} queued job(s) for it, ending the trip");
             pawn.Map?.GetComponent<SweepManager>()?.EndOrderWhenJobEnds(pawn, job, $"target launched/left the map ({label})");
@@ -1497,6 +1501,25 @@ namespace DoNotBeLazy.Jobs
             pawn.jobs.jobQueue.RemoveAll(pawn, j =>
             {
                 bool hit = j != null && (j.targetA.Thing == target || j.targetB.Thing == target);
+                if (hit) { removed++; }
+                return hit;
+            });
+            return removed;
+        }
+
+        // Section 70. The same removal as DropQueuedJobsFor, for a target that
+        // loaded as nothing: queued container trips of ours with no target.
+        private static int DropQueuedTargetlessTrips(Pawn pawn)
+        {
+            int removed = 0;
+            if (pawn.jobs?.jobQueue == null)
+            {
+                return 0;
+            }
+            pawn.jobs.jobQueue.RemoveAll(pawn, j =>
+            {
+                bool hit = j != null && j.def == DnblJobDefOf.StuffAndHaul
+                    && j.haulMode == HaulMode.ToContainer && j.targetB.Thing == null;
                 if (hit) { removed++; }
                 return hit;
             });
@@ -1866,11 +1889,19 @@ namespace DoNotBeLazy.Jobs
         // vanilla's own: with nothing in the hands the job ends
         // Incompletable with a logged reason, and vanilla's condition is
         // never reached. Fires once, because it ends the job.
-        private void GuardCarriedThing(Toil toil)
+        // needsTargetThing (the container toil): vanilla reads
+        // targetB.Thing.Destroyed unguarded, and a job loaded mid-carry whose
+        // pod was destroyed before the save has no targetB thing.
+        private void GuardCarriedThing(Toil toil, bool needsTargetThing = false)
         {
             toil.endConditions.Insert(0, () =>
             {
                 Pawn actor = toil.actor;
+                if (needsTargetThing && actor?.jobs?.curJob != null && actor.jobs.curJob.GetTarget(TargetIndex.B).Thing == null)
+                {
+                    Logger.Message($"{actor.LabelShort}: the destination container is gone while carrying to it; ending the stuffing trip");
+                    return JobCondition.Incompletable;
+                }
                 if (actor == null || actor.carryTracker == null || actor.carryTracker.CarriedThing != null)
                 {
                     return JobCondition.Ongoing;

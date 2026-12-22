@@ -61,21 +61,10 @@ namespace DoNotBeLazy.Components
         // recreation cannot help.
         private static readonly HashSet<Pawn> moodFutileLogged = new HashSet<Pawn>();
 
-        // Section 29: needs already alerted for a drafted pawn ("Food",
-        // "Rest"). A need leaves the set when it recovers; the pawn leaves it
-        // when undrafted, so a redraft alerts again.
-        private static readonly Dictionary<Pawn, HashSet<string>> draftedAlerted = new Dictionary<Pawn, HashSet<string>>();
-
-        // Section 34 item 4.4: ONE accumulated letter for every drafted pawn
-        // below a food or rest threshold. draftedLow is rebuilt each pass
-        // (pawn -> "Food 8%, Rest 6%"); letteredPawns is who the open letter
-        // lists. A pass that finds a pawn not yet listed replaces the letter
-        // (the previous one is removed from the letter stack) with one
-        // listing everybody now low; a pass where nobody is low removes it.
-        // A pawn who recovers or is undrafted drops off the next replacement.
-        private static readonly Dictionary<Pawn, string> draftedLow = new Dictionary<Pawn, string>();
-        private static readonly HashSet<Pawn> letteredPawns = new HashSet<Pawn>();
-        private static Letter draftedLetter;
+        // Order of 2026-12-21: a drafted pawn raises nothing about its needs.
+        // Pawns whose one "not acting while drafted" line is written for the
+        // present draft; a pawn leaves the set when undrafted.
+        private static readonly HashSet<Pawn> draftedNoted = new HashSet<Pawn>();
 
         // Called from the NeedMonitor constructor: a new or loaded game must
         // not inherit the last game's pass tick, timers or Pawn references.
@@ -86,10 +75,7 @@ namespace DoNotBeLazy.Components
             lastDecline.Clear();
             skipLogged.Clear();
             moodFutileLogged.Clear();
-            draftedAlerted.Clear();
-            draftedLow.Clear();
-            letteredPawns.Clear();
-            draftedLetter = null;
+            draftedNoted.Clear();
             SweepManager.ResetModIssuedJobs();
         }
 
@@ -108,7 +94,6 @@ namespace DoNotBeLazy.Components
             }
 
             lastPassTick = now;
-            draftedLow.Clear();
 
             foreach (Map map in Find.Maps)
             {
@@ -131,15 +116,6 @@ namespace DoNotBeLazy.Components
                     }
                 }
             }
-
-            try
-            {
-                UpdateDraftedLetter();
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"safety net: the drafted-pawn letter failed: {ex}");
-            }
         }
 
         private static bool Low(Need need, float threshold)
@@ -154,13 +130,17 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            if (!pawn.Drafted)
+            {
+                draftedNoted.Remove(pawn);
+            }
+
             // On a * order (active, paused or queued): the order's own need
             // pause owns this pawn.
             if (sweepManager != null && sweepManager.TryGetActiveSweep(pawn, out SweepOrder _))
             {
                 lastDecline.Remove(pawn);
                 skipLogged.Remove(pawn);
-                draftedAlerted.Remove(pawn);
                 return;
             }
 
@@ -183,17 +163,26 @@ namespace DoNotBeLazy.Components
             {
                 moodFutileLogged.Remove(pawn);
             }
-            else if (!lowMood && pawn.needs.joy != null && moodFutileLogged.Add(pawn))
+            else if (!pawn.Drafted && !lowMood && pawn.needs.joy != null && moodFutileLogged.Add(pawn))
             {
                 Logger.Message($"safety net: {pawn.LabelShort} Mood {pawn.needs.mood.CurLevelPercentage:P0} is at or below the mood setting {NeedMonitor.EffectiveMoodThreshold(pawn, 0f):P0} but Recreation is already {pawn.needs.joy.CurLevelPercentage:P0} - recreation cannot help, trying a fine or lavish meal, then sleep");
             }
 
-            AlertIfDrafted(pawn, lowFood, lowRest, food, rest, settings);
             if (!lowFood && !lowRest && !lowJoy && !lowMood && !moodFallback)
             {
                 lastDecline.Remove(pawn);
                 quietUntil.Remove(pawn);
                 skipLogged.Remove(pawn);
+                return;
+            }
+
+            // Drafted: never sent, one log line per draft.
+            if (pawn.Drafted && !pawn.Dead)
+            {
+                if (draftedNoted.Add(pawn))
+                {
+                    Logger.Message($"safety net: {pawn.LabelShort} is below a need threshold - not acting while drafted ({NeedMonitor.LevelsText(pawn)})");
+                }
                 return;
             }
 
@@ -204,7 +193,6 @@ namespace DoNotBeLazy.Components
 
             // Babies are fed and put down by their carers, not sent.
             string skip = pawn.Dead ? "dead"
-                : pawn.Drafted ? "drafted"
                 : pawn.Downed ? "downed"
                 : pawn.InMentalState ? "in a mental state"
                 : pawn.IsWildMan() ? "a wild man"
@@ -483,135 +471,6 @@ namespace DoNotBeLazy.Components
 
             skipLogged[pawn] = new SkipNote { Reason = key, Tick = now };
             Logger.Message($"safety net: {pawn.LabelShort} is below a need threshold but was skipped - {reason} ({NeedMonitor.LevelsText(pawn)})");
-        }
-
-        // Section 29: alert only. A drafted pawn whose food or rest is at or
-        // below its safety threshold gets one on-screen message per need
-        // (and a log line). Never undrafts, never gives a job. Verified by
-        // reflection 2026-10-23: Messages.Message(string, LookTargets,
-        // MessageTypeDef, bool); MessageTypeDefOf.NegativeEvent exists.
-        private static void AlertIfDrafted(Pawn pawn, bool lowFood, bool lowRest, Need food, Need rest, DoNotBeLazySettings settings)
-        {
-            if (!pawn.Drafted)
-            {
-                draftedAlerted.Remove(pawn);
-                return;
-            }
-
-            if (!draftedAlerted.TryGetValue(pawn, out HashSet<string> done))
-            {
-                done = new HashSet<string>();
-                draftedAlerted[pawn] = done;
-            }
-
-            AlertNeed(pawn, done, "Food", lowFood, food, settings.safetyHungerThreshold);
-            AlertNeed(pawn, done, "Rest", lowRest, rest, settings.safetySleepThreshold);
-
-            if (lowFood || lowRest)
-            {
-                var parts = new List<string>();
-                if (lowFood) parts.Add($"Food {food.CurLevelPercentage:P0}");
-                if (lowRest) parts.Add($"Rest {rest.CurLevelPercentage:P0}");
-                draftedLow[pawn] = string.Join(", ", parts.ToArray());
-            }
-        }
-
-        // Section 34 item 4.4 (ordered 2026-10-25): the letter that goes with
-        // the on-screen message. One letter, replaced when a pawn not yet
-        // listed qualifies. Verified by reflection 2026-10-25 on
-        // lib\Assembly-CSharp.dll: LetterMaker.MakeLetter(TaggedString,
-        // TaggedString, LetterDef, LookTargets, Faction, Quest,
-        // List<ThingDef>) returns a ChoiceLetter; LetterStack.ReceiveLetter
-        // (Letter, string, int, bool), RemoveLetter(Letter) and
-        // LettersListForReading exist; LetterDefOf.NegativeEvent exists;
-        // LookTargets has a constructor taking IEnumerable<Pawn>.
-        private static void UpdateDraftedLetter()
-        {
-            LetterStack stack = Find.LetterStack;
-            if (stack == null)
-            {
-                return;
-            }
-
-            bool anyNew = false;
-            foreach (Pawn pawn in draftedLow.Keys)
-            {
-                if (!letteredPawns.Contains(pawn))
-                {
-                    anyNew = true;
-                    break;
-                }
-            }
-
-            if (draftedLow.Count == 0)
-            {
-                if (draftedLetter != null)
-                {
-                    if (stack.LettersListForReading.Contains(draftedLetter))
-                    {
-                        stack.RemoveLetter(draftedLetter);
-                    }
-
-                    draftedLetter = null;
-                    Logger.Order("safety net: LETTER removed - no drafted pawn is below a need threshold now");
-                }
-
-                letteredPawns.Clear();
-                return;
-            }
-
-            if (!anyNew)
-            {
-                // nobody new: keep the open letter; a recovered pawn drops
-                // off at the next replacement, and is "new" if it falls again
-                letteredPawns.IntersectWith(draftedLow.Keys);
-                return;
-            }
-
-            var pawns = new List<Pawn>(draftedLow.Keys);
-            var lines = new List<string>();
-            foreach (Pawn pawn in pawns)
-            {
-                lines.Add($"{pawn.LabelShort}: {draftedLow[pawn]}");
-            }
-
-            if (draftedLetter != null && stack.LettersListForReading.Contains(draftedLetter))
-            {
-                stack.RemoveLetter(draftedLetter);
-            }
-
-            string label = pawns.Count == 1 ? "Drafted colonist in need" : "Drafted colonists in need";
-            string text = "These drafted colonists are at or below a food or rest threshold. The safety net does not send drafted pawns - undraft them to let it act.\n\n"
-                + string.Join("\n", lines.ToArray());
-            ChoiceLetter letter = LetterMaker.MakeLetter(label, text, LetterDefOf.NegativeEvent, new LookTargets(pawns), null, null, null);
-            stack.ReceiveLetter(letter, null, 0, true);
-            draftedLetter = letter;
-            letteredPawns.Clear();
-            foreach (Pawn pawn in pawns)
-            {
-                letteredPawns.Add(pawn);
-            }
-
-            Logger.Order($"safety net: LETTER sent - {pawns.Count} drafted pawn{(pawns.Count == 1 ? "" : "s")} below a need threshold: {string.Join("; ", lines.ToArray())}");
-        }
-
-        private static void AlertNeed(Pawn pawn, HashSet<string> done, string need, bool low, Need level, float threshold)
-        {
-            if (!low)
-            {
-                done.Remove(need);
-                return;
-            }
-
-            if (!done.Add(need))
-            {
-                return;
-            }
-
-            string text = $"{pawn.LabelShort} is drafted and {need} is at {level.CurLevelPercentage:P0} (at or below {threshold:P0}). Not sent - undraft to let the safety net act.";
-            Messages.Message(text, pawn, MessageTypeDefOf.NegativeEvent, false);
-            // Logger.Order, not Message: a message shown to the player is logged whether or not verbose logging is on.
-            Logger.Order($"safety net: ALERT {text} ({NeedMonitor.LevelsText(pawn)})");
         }
 
         // Jobs that mark an emergency, beyond workGiverDef.emergency (the

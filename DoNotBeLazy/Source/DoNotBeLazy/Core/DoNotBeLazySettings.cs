@@ -203,7 +203,7 @@ namespace DoNotBeLazy.Core
             Text.Font = GameFont.Small;
 
             listing.Gap();
-            listing.Label("Need thresholds (section 30): one per need, for every pawn. Below it the pawn is sent to eat, bed or recreation - a * order pauses for it, other colonists are sent by the safety net. 0% switches that need off. The safety net skips drafted, downed, in a mental state, already doing it, or on a job you forced:");
+            listing.Label("Need thresholds: one per need, for every pawn. Below it the pawn is sent to eat, bed or recreation - a * order pauses for it, other colonists are sent by the safety net. 0% switches that need off. The safety net skips drafted, downed, in a mental state, already doing it, or on a job you forced:");
             listing.Label($"Hunger threshold: {safetyHungerThreshold:P0}");
             safetyHungerThreshold = SliderWithPercentBox(listing, safetyHungerThreshold, 0f, 0.30f, ref safetyHungerBuffer);
 
