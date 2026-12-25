@@ -1550,6 +1550,13 @@ namespace DoNotBeLazy.Patches
                                 failReason = JobFailReason.Reason;
                                 failThing = thing;
                             }
+                            else if (failReason == null && VehicleCompat.IsCargoLoadingWork(def) && VehicleCompat.IsVehicle(thing)
+                                && VehicleCompat.CoveredByOthers(pawn, thing, true))
+                            {
+                                // section 83: VF writes no reason, the entry would just vanish
+                                failReason = "others are already bringing everything it wants";
+                                failThing = thing;
+                            }
                             else if (failReason == null && FilthCompat.IsFilthCleaning(def))
                             {
                                 // WorkGiver_CleanFilth writes no

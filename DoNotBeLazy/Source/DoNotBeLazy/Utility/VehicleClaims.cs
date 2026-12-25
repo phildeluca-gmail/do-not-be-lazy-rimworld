@@ -150,7 +150,9 @@ namespace DoNotBeLazy.Utility
                 return true;
             }
             Job cur = other.CurJob;
-            bool running = cur != null && cur.def == DnblJobDefOf.StuffAndHaul && cur.targetB.Thing == vehicle;
+            // the driver's fixedTarget first: on a detour to storage targetB is a cell
+            bool running = cur != null && cur.def == DnblJobDefOf.StuffAndHaul
+                && (((other.jobs.curDriver as JobDriver_StuffAndHaul)?.FixedTargetThing ?? cur.targetB.Thing) == vehicle);
             return !running && now - claim.tick > GraceTicks;
         }
     }

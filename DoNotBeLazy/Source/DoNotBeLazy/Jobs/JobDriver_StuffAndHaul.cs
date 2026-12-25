@@ -73,6 +73,8 @@ namespace DoNotBeLazy.Jobs
         // job.targetB is rewritten when a stack goes to storage instead.
         private bool vehicleCargo;
         private LocalTargetInfo fixedTarget;
+        // for VehicleClaims; null before the toils are built
+        public Thing FixedTargetThing => fixedTarget.Thing;
         private bool vehicleReachChecked;
 
         // 2026-12-07, order "I want all such orders fixed, not just Lady's.
@@ -722,6 +724,13 @@ namespace DoNotBeLazy.Jobs
                 yield return PickUpToil(isPrimary: true);
             }
 
+            // Section 83: claims are not saved, so a loaded trip claims its cargo
+            // again here. ItemLedger's constructor has already cleared the table.
+            if (restoring)
+            {
+                RefreshClaims();
+            }
+
             // Pre-declared so every toil below can jump to one another
             // regardless of yield order - the same forward/backward jump
             // pattern vanilla's own JobDriver_HaulToCell and PUAH's drivers
@@ -984,8 +993,8 @@ namespace DoNotBeLazy.Jobs
                     if (stillWanted >= 0)
                     {
                         // Units other pawns were handed or carry for this
-                        // vehicle (VehicleClaims, section 45).
-                        others = VehicleClaims.OthersHold(pawn, job.targetB.Thing, VehicleCompat.EntryKey(job.targetB.Thing, thing));
+                        // vehicle (VehicleClaims, section 45) or on VF load jobs (83).
+                        others = VehicleCompat.OthersBringing(pawn, job.targetB.Thing, VehicleCompat.EntryKey(job.targetB.Thing, thing));
                         stillWanted = Mathf.Max(0, stillWanted - others);
                     }
                     if (stillWanted >= 0 && stillWanted < take)
@@ -1559,7 +1568,7 @@ namespace DoNotBeLazy.Jobs
 
                 string vehicleLabel = vehicle?.LabelShort ?? "the vehicle";
                 int asked = item.stackCount;
-                int added = VehicleCompat.DeliverToVehicle(vehicle, item, out int pendingLeft, out string reason);
+                int added = VehicleCompat.DeliverToVehicle(pawn, vehicle, item, out int pendingLeft, out string reason);
                 if (added <= 0)
                 {
                     SendToStorage(item, $"{vehicleLabel} took none: {reason}");
@@ -1593,7 +1602,8 @@ namespace DoNotBeLazy.Jobs
         // Units delivered, dropped or sent to storage stop counting.
         private void RefreshClaims()
         {
-            Thing vehicle = job?.targetB.Thing;
+            // fixedTarget, not targetB: a trip on its way to storage has a cell there
+            Thing vehicle = fixedTarget.Thing;
             if (!vehicleCargo || vehicle == null)
             {
                 return;

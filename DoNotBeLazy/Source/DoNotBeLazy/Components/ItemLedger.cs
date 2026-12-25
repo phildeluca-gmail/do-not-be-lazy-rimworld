@@ -66,6 +66,9 @@ namespace DoNotBeLazy.Components
             open.Clear();
             owner.Clear();
             JobDriver_StuffAndHaul.ResetLogThrottles();
+            // Vehicle load claims are not saved (section 45). Cleared here, before
+            // jobs are rebuilt, because a loaded trip claims again (section 83).
+            DoNotBeLazy.Utility.VehicleClaims.Clear();
         }
 
         // ---- open entries survive a game load - architecture section 26 ----
@@ -150,9 +153,6 @@ namespace DoNotBeLazy.Components
         public override void FinalizeInit()
         {
             base.FinalizeInit();
-
-            // Vehicle load claims never survive a load (section 45).
-            DoNotBeLazy.Utility.VehicleClaims.Clear();
 
             List<Row> rows = loadedRows;
             loadedRows = null;

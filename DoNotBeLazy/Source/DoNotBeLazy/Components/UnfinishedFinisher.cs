@@ -38,6 +38,11 @@ namespace DoNotBeLazy.Components
             public bool TempBill;
             public Job HaulJob;
             public int StartTick;
+            // The time limit counts from the last progress, not from StartTick.
+            public int ProgressTick;
+            public float LastWorkLeft;
+            public float StartWorkLeft;
+            public bool PastLimitLogged;
             public bool Manual;
             public string Label;
         }
@@ -125,6 +130,7 @@ namespace DoNotBeLazy.Components
                         active[u.thingIDNumber] = new Order
                         {
                             Uft = u, Pawn = p, Bill = b, TempBill = temp, StartTick = tick, Manual = false,
+                            ProgressTick = tick, LastWorkLeft = u.workLeft, StartWorkLeft = u.workLeft,
                             Label = u.LabelNoCount + " (" + u.ThingID + ") at " + u.PositionHeld
                         };
                         Logger.Always("Force-finish: after load, " + p.LabelShort + " still holds a * finish order on " + u.LabelNoCount + " (" + u.ThingID + ")" + (temp ? "; one-off bill kept." : "."));
@@ -317,7 +323,8 @@ namespace DoNotBeLazy.Components
                 var o = new Order
                 {
                     Uft = uft, Pawn = pawn, Bill = bill, TempBill = temp, HaulJob = needHaul ? haul : null,
-                    StartTick = tick, Manual = manual, Label = label
+                    StartTick = tick, Manual = manual, Label = label,
+                    ProgressTick = tick, LastWorkLeft = uft.workLeft, StartWorkLeft = uft.workLeft
                 };
                 active[id] = o;
                 lastNoPawnReason.Remove(id);
@@ -619,6 +626,15 @@ namespace DoNotBeLazy.Components
             }
         }
 
+        // 234.1b: the maker resumed a kept order, so the time limit counts from now.
+        internal static void RestartLimit(UnfinishedThing uft)
+        {
+            if (uft != null && active.TryGetValue(uft.thingIDNumber, out Order o))
+            {
+                o.ProgressTick = Find.TickManager.TicksGame;
+            }
+        }
+
         // ---- watching orders ----
 
         private static void CheckOrders(int tick)
@@ -637,7 +653,10 @@ namespace DoNotBeLazy.Components
                 }
                 else if (o.Pawn.Dead || o.Pawn.Destroyed || !o.Pawn.Spawned) ended = "the pawn is gone (dead or left the map)";
                 else if (o.Pawn.Downed) ended = "the pawn was downed";
-                else if (tick - o.StartTick > OrderTimeout) ended = "timed out after " + OrderTimeout + " ticks";
+                // 234.1b: not while a kept order waits for its maker
+                else if (NoteProgress(o, tick) > OrderTimeout
+                    && !(o.Pawn.Map?.GetComponent<SweepManager>()?.FinishWaitsForMaker(o.Pawn, o.Uft) ?? false))
+                    ended = "timed out: no progress for " + OrderTimeout + " ticks (workLeft " + o.Uft.workLeft.ToString("F0") + ")";
                 else
                 {
                     Job cj = o.Pawn.CurJob;
@@ -681,6 +700,26 @@ namespace DoNotBeLazy.Components
             }
             foreach (int k in done) active.Remove(k);
             ProcessChain(tick);
+        }
+
+        // Returns the ticks since the order last made progress: its work left went
+        // down (DoRecipeWork writes it to the item every work tick), or the pawn is
+        // on the DoBill job for its bill.
+        private static int NoteProgress(Order o, int tick)
+        {
+            float left = o.Uft.workLeft;
+            Job cj = o.Pawn.CurJob;
+            bool onBill = cj != null && cj.def == JobDefOf.DoBill && o.Bill != null && cj.bill == o.Bill;
+            if (onBill || left < o.LastWorkLeft) o.ProgressTick = tick;
+            o.LastWorkLeft = left;
+            if (!o.PastLimitLogged && tick - o.StartTick > OrderTimeout && tick - o.ProgressTick <= OrderTimeout)
+            {
+                o.PastLimitLogged = true;
+                Logger.Always("Force-finish: " + o.Label + ", " + o.Pawn.LabelShort + ": not timed out " + (tick - o.StartTick)
+                    + " ticks after issue; last progress " + (tick - o.ProgressTick) + " ticks ago, workLeft " + left.ToString("F0")
+                    + " (was " + o.StartWorkLeft.ToString("F0") + ").");
+            }
+            return tick - o.ProgressTick;
         }
 
         // Hands a pawn who just finished an item the next one, once its product haul is over.

@@ -326,8 +326,8 @@ namespace DoNotBeLazy.Components
                 powerFinishBackoff[uft] = now + AlwaysUseBackoffTicks;
                 return null;
             }
-            var drafted = new List<Pawn>();
-            if (BenchServed(bench, giver, drafted))
+            var unable = new List<KeyValuePair<Pawn, string>>();
+            if (BenchServed(bench, giver, unable))
             {
                 return "power is back and another pawn already holds the bench with an order";
             }
@@ -337,11 +337,13 @@ namespace DoNotBeLazy.Components
             }
             alwaysUseBackoffUntil.Remove(bench);
             PickWorker(bench, giver, "power returned after the bench's order was released");
-            if (drafted.Count > 0)
+            // a drafted holder's order ends once another pawn really holds the bench
+            Pawn standIn = unable.Count > 0 ? AbleHolder(bench, unable) : null;
+            if (standIn != null)
             {
-                HandBenchOver(bench, drafted); // a drafted holder's order ends once another pawn really holds the bench
+                HandBenchOver(bench, unable, standIn);
             }
-            if (BenchServed(bench, giver, new List<Pawn>()))
+            if (BenchServed(bench, giver, new List<KeyValuePair<Pawn, string>>()))
             {
                 return "power is back and a pawn was assigned (see the ALWAYS-USE assign line)";
             }
@@ -449,6 +451,11 @@ namespace DoNotBeLazy.Components
         private void PollAlwaysUse()
         {
             PollPowerRelease();
+            if (alwaysUseReleaseLater.Count > 0 && Find.TickManager.TicksGame % 30 == 0)
+            {
+                try { CheckLaterReleases(); }
+                catch (Exception ex) { Logger.Warning($"ALWAYS-USE replacement release failed: {ex}"); }
+            }
             if (alwaysUseBorrowed.Count > 0 && Find.TickManager.TicksGame % 30 == 0)
             {
                 try { CheckBorrowedWorkers(); }
@@ -505,20 +512,36 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
-            // A worker's order counts even while it is paused (need, power) or retrying.
-            // A drafted worker's does not (207.6-B): it is collected here and ended
-            // only once another pawn really holds the bench.
-            var draftedHolders = new List<Pawn>();
+            // 229.5b: a holder who cannot work here now (collected in unable) does not
+            // keep the bench, and is ended only once another pawn really holds it.
+            var unable = new List<KeyValuePair<Pawn, string>>();
             // Section 82: complete bills hold nobody.
             if (!giver.BillStack.AnyShouldDoNow)
             {
                 ReleaseWhenBillsDone(bench);
             }
-            if (BenchServed(bench, giver, draftedHolders))
+            if (BenchServed(bench, giver, unable))
             {
+                if (unable.Count > 0)
+                {
+                    Pawn able = AbleHolder(bench, unable);
+                    if (able != null)
+                    {
+                        HandBenchOver(bench, unable, able);
+                    }
+                }
+                alwaysUseUnable.Remove(bench);
                 alwaysUseReason.Remove(bench);
                 alwaysUseBillReason.Remove(bench);
                 return;
+            }
+            if (unable.Count > 0)
+            {
+                alwaysUseUnable[bench] = unable[0].Key.LabelShort + " " + unable[0].Value;
+            }
+            else
+            {
+                alwaysUseUnable.Remove(bench);
             }
 
             int now = Find.TickManager.TicksGame;
@@ -540,37 +563,31 @@ namespace DoNotBeLazy.Components
             }
             alwaysUseBackoffUntil.Remove(bench);
 
-            PickWorker(bench, giver, trigger);
-            if (draftedHolders.Count > 0)
-            {
-                HandBenchOver(bench, draftedHolders);
-            }
-        }
-
-        // 207.6-B. The drafted worker's order is ended only when another pawn now holds
-        // the bench. If nobody took it, the order stays paused and the pawn resumes
-        // when undrafted. Applies to any order on a flagged bench, whoever gave it.
-        private void HandBenchOver(Thing bench, List<Pawn> draftedHolders)
-        {
+            var lifted = LiftWaitingClaims(unable, bench);
             Pawn newWorker = null;
-            foreach (KeyValuePair<Pawn, SweepOrder> kv in activeSweeps)
+            try
             {
-                if (kv.Value.WorkstationTarget == bench && !draftedHolders.Contains(kv.Key) && AlwaysUseWorkerPresent(kv.Key) && !kv.Key.Drafted)
+                PickWorker(bench, giver, unable.Count > 0 ? alwaysUseUnable[bench] : trigger);
+                newWorker = unable.Count > 0 ? AbleHolder(bench, unable) : null;
+            }
+            finally
+            {
+                if (newWorker == null)
                 {
-                    newWorker = kv.Key;
-                    break;
+                    RestoreClaims(lifted);
                 }
             }
-            if (newWorker == null)
+            if (newWorker != null)
             {
-                return;
-            }
-            foreach (Pawn drafted in draftedHolders)
-            {
-                if (activeSweeps.TryGetValue(drafted, out SweepOrder o) && o.WorkstationTarget == bench)
+                foreach (KeyValuePair<Pawn, string> kv in unable)
                 {
-                    RemoveSweep(drafted, $"the pawn was drafted, bench given to another pawn ({newWorker.LabelShort})");
+                    if (queuedOrders.TryGetValue(kv.Key, out List<SweepOrder> q) && q.Exists(o => o.WorkstationTarget == bench))
+                    {
+                        Logger.Order($"ALWAYS-USE queued order kept: {kv.Key.LabelShort}'s order for {BenchText(bench)} stays in the queue; {newWorker.LabelShort} works the bench now");
+                    }
                 }
+                HandBenchOver(bench, unable, newWorker);
+                alwaysUseUnable.Remove(bench);
             }
         }
 
@@ -606,7 +623,7 @@ namespace DoNotBeLazy.Components
             }
 
             // A bench another pawn holds is not taken (section 35).
-            if (map.reservationManager.TryGetReserver(bench, Faction.OfPlayer, out Pawn holder))
+            if (map.reservationManager.TryGetReserver(bench, Faction.OfPlayer, out Pawn holder) && !IsUnableHolder(holder, bench))
             {
                 SetAlwaysUseReason(bench, "the bench is held by another pawn", $"held by {holder.LabelShort}");
                 return;
@@ -665,7 +682,8 @@ namespace DoNotBeLazy.Components
             var passed = new Dictionary<string, int>();
             foreach (Pawn p in pool)
             {
-                string block = AlwaysUseBlock(p, workGiver);
+                string block = AlwaysUseBlock(p, workGiver)
+                    ?? (IsAlwaysUse(bench) && PlayersQueuedOrder(p, out _) ? "has a player's order waiting" : null);
                 if (block == null)
                 {
                     candidates.Add(p);
@@ -924,39 +942,59 @@ namespace DoNotBeLazy.Components
             return null;
         }
 
-        private bool BenchServed(Thing bench, IBillGiver giver, List<Pawn> draftedHolders)
+        // True when a holder can work the bench now. Holders who cannot are listed with why.
+        private bool BenchServed(Thing bench, IBillGiver giver, List<KeyValuePair<Pawn, string>> unable)
         {
+            Pawn able = null;
+            SweepOrder held = null;
             foreach (KeyValuePair<Pawn, SweepOrder> kv in activeSweeps)
             {
-                if (kv.Value.WorkstationTarget == bench && AlwaysUseWorkerPresent(kv.Key))
+                if (kv.Value.WorkstationTarget != bench || !AlwaysUseWorkerPresent(kv.Key))
                 {
-                    if (kv.Key.Drafted)
-                    {
-                        draftedHolders.Add(kv.Key);
-                        continue;
-                    }
-                    // The worker's own kind of bill is done and only bills of another
-                    // work type are due: it would wait out eight retries (about 4200
-                    // ticks) holding the bench. End it; the next poll picks for the rest.
-                    if (workstationRetryAt.ContainsKey(kv.Key) && !pausedForNeed.ContainsKey(kv.Key)
-                        && kv.Value.FinishUft == null && kv.Value.WorkGiverDef.Worker is WorkGiver_DoBill
-                        && giver.BillStack.AnyShouldDoNow && !HasDueBillFor(giver, kv.Value.WorkGiverDef))
-                    {
-                        alwaysUsePickTick.Remove(bench); // not a failed pick
-                        RemoveSweep(kv.Key, $"no {kv.Value.WorkGiverDef.workType?.defName} bills left at {bench.LabelShort}, the rest need another work type");
-                    }
-                    return true; // at once: activeSweeps may just have changed
+                    continue;
+                }
+                string why = WorkerUnable(kv.Key, kv.Value);
+                if (why != null)
+                {
+                    unable.Add(new KeyValuePair<Pawn, string>(kv.Key, why));
+                }
+                else if (able == null)
+                {
+                    able = kv.Key;
+                    held = kv.Value;
                 }
             }
+            if (able != null)
+            {
+                // The worker's own kind of bill is done and only bills of another
+                // work type are due: it would wait out eight retries (about 4200
+                // ticks) holding the bench. End it; the next poll picks for the rest.
+                if (workstationRetryAt.ContainsKey(able) && !pausedForNeed.ContainsKey(able)
+                    && held.FinishUft == null && held.WorkGiverDef.Worker is WorkGiver_DoBill
+                    && giver.BillStack.AnyShouldDoNow && !HasDueBillFor(giver, held.WorkGiverDef))
+                {
+                    alwaysUsePickTick.Remove(bench); // not a failed pick
+                    RemoveSweep(able, $"no {held.WorkGiverDef.workType?.defName} bills left at {bench.LabelShort}, the rest need another work type");
+                }
+                return true;
+            }
+            // only in a queue: on a flagged bench that pawn is busy with another order, so it serves nothing
+            bool flagged = IsAlwaysUse(bench);
             foreach (KeyValuePair<Pawn, List<SweepOrder>> kv in queuedOrders)
             {
-                if (kv.Value.Exists(o => o.WorkstationTarget == bench) && AlwaysUseWorkerPresent(kv.Key))
+                if (kv.Value.Exists(o => o.WorkstationTarget == bench) && AlwaysUseWorkerPresent(kv.Key)
+                    && !unable.Exists(u => u.Key == kv.Key))
                 {
-                    if (kv.Key.Drafted && activeSweeps.TryGetValue(kv.Key, out SweepOrder own) && own.WorkstationTarget != bench)
+                    if (!flagged)
                     {
-                        continue; // drafted pawn holding the bench only in its queue: not handed over, not served
+                        // section 78 on an unflagged bench: as before, unless drafted elsewhere
+                        if (kv.Key.Drafted && activeSweeps.TryGetValue(kv.Key, out SweepOrder own) && own.WorkstationTarget != bench)
+                        {
+                            continue;
+                        }
+                        return true;
                     }
-                    return true;
+                    unable.Add(new KeyValuePair<Pawn, string>(kv.Key, "is busy with another order"));
                 }
             }
             return false;
@@ -1030,7 +1068,8 @@ namespace DoNotBeLazy.Components
                 return false;
             }
             alwaysUseReason[bench] = reason;
-            Logger.Order($"ALWAYS-USE waiting: {BenchText(bench)}: {reason}" + (detail == null ? "" : $" ({detail})"));
+            Logger.Order($"ALWAYS-USE waiting: {BenchText(bench)}: {reason}" + (detail == null ? "" : $" ({detail})")
+                + (alwaysUseUnable.TryGetValue(bench, out string who) ? $"; {who} and keeps the order" : ""));
             return true;
         }
 
@@ -1471,12 +1510,13 @@ namespace DoNotBeLazy.Components
         }
 
         // A finish order (section 55) on this item, running, paused or queued. A drafted
-        // pawn's does not count: the bench is given to another pawn then (207.6-B).
-        private bool HeldByFinishOrder(UnfinishedThing uft)
+        // pawn's does not count: the bench is given to another pawn then (207.6-B),
+        // and so for any unable holder of this flagged bench (229.5b).
+        private bool HeldByFinishOrder(UnfinishedThing uft, Thing bench)
         {
             foreach (KeyValuePair<Pawn, SweepOrder> kv in activeSweeps)
             {
-                if (kv.Value.FinishUft == uft && !kv.Key.Drafted)
+                if (kv.Value.FinishUft == uft && !kv.Key.Drafted && !IsUnableHolder(kv.Key, bench))
                 {
                     return true;
                 }
@@ -1538,13 +1578,18 @@ namespace DoNotBeLazy.Components
             {
                 for (int i = 0; i < queue.Count; i++)
                 {
+                    // an unable holder's own waiting order jobs go when the order does
+                    if (IsOwnOrderStep(maker, queue[i].job) && IsUnableHolder(maker, bench))
+                    {
+                        continue;
+                    }
                     if (JobTouchesItem(queue[i].job, uft, bill))
                     {
                         return "has it queued as a job";
                     }
                 }
             }
-            if (queuedOrders.TryGetValue(maker, out List<SweepOrder> q) && q.Exists(o => o.WorkstationTarget == bench))
+            if (queuedOrders.TryGetValue(maker, out List<SweepOrder> q) && q.Exists(o => o.WorkstationTarget == bench && (o.FinishUft == uft || !IsAlwaysUse(bench))))
             {
                 return "has it queued as a * order";
             }
@@ -1611,7 +1656,7 @@ namespace DoNotBeLazy.Components
                 {
                     Pawn maker = uft.Creator;
                     string away = MakerAway(maker, wg, pool, bill);
-                    if (maker == null || away == null || MakerHolds(maker, uft, bill, bench) != null || HeldByFinishOrder(uft))
+                    if (maker == null || away == null || MakerHolds(maker, uft, bill, bench) != null || HeldByFinishOrder(uft, bench))
                     {
                         continue; // the maker is free (the normal pick gives them their own item) or still holds it
                     }
@@ -1636,7 +1681,7 @@ namespace DoNotBeLazy.Components
             var candidates = new List<Pawn>();
             foreach (Pawn p in pool)
             {
-                if (p != maker && AlwaysUseBlock(p, wg) == null)
+                if (p != maker && AlwaysUseBlock(p, wg) == null && !(IsAlwaysUse(bench) && PlayersQueuedOrder(p, out _)))
                 {
                     candidates.Add(p);
                 }
@@ -2043,6 +2088,7 @@ namespace DoNotBeLazy.Components
         {
             alwaysUseBackoffUntil.Remove(bench);
             alwaysUseReason.Remove(bench);
+            alwaysUseUnable.Remove(bench);
             alwaysUseBillReason.Remove(bench);
             alwaysUsePickTick.Remove(bench);
         }

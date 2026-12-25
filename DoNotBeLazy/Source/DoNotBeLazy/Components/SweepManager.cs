@@ -519,6 +519,12 @@ namespace DoNotBeLazy.Components
                 return true;
             }
 
+            // 229.5b: the next order after a flagged-bench hand-over does not pull the pawn away
+            if ((paused.need == HandOverPauseLabel || heldAfterHandOver.Contains(pawn)) && BusyElsewhere(pawn))
+            {
+                return true;
+            }
+
             Job cur = pawn.jobs?.curJob;
             if (paused.need == "Power" && activeSweeps.TryGetValue(pawn, out SweepOrder powerOrder)
                 && powerOrder.WorkstationTarget != null)
@@ -4079,6 +4085,8 @@ namespace DoNotBeLazy.Components
                 DropRegisteredCargoOnLeaving(pawn, ending, reason);
                 uncountedLogAt.Remove(ending);
                 heldBenchLogAt.Remove(ending);
+                alwaysUseFinishKept.Remove(ending);
+                alwaysUseReleaseLater.Remove(pawn);
 
                 // What the pawn is doing at the moment we let go of it, but
                 // only when it is not the job we gave it. That is the whole
@@ -4119,6 +4127,7 @@ namespace DoNotBeLazy.Components
                 lastSweepEndTick[pawn] = Find.TickManager.TicksGame;
             }
             endOrderAfterJob.Remove(pawn);
+            heldAfterHandOver.Remove(pawn);
             DiscardHeldSteps(pawn);
             pausedForNeed.Remove(pawn);
             // the player's order may still be ahead: give vanilla its mark back
@@ -4295,7 +4304,8 @@ namespace DoNotBeLazy.Components
         // there is still nothing - which calls back in here for the order
         // after. Each step takes one order off the queue, so the depth is
         // bounded by the queue's length.
-        private void StartNextQueued(Pawn pawn)
+        // carry: the pause of a worker taken off a flagged bench (229.5b); the next order starts under it.
+        private void StartNextQueued(Pawn pawn, PauseInfo? carry = null)
         {
             if (activeSweeps.ContainsKey(pawn) || !queuedOrders.TryGetValue(pawn, out List<SweepOrder> queue))
             {
@@ -4332,11 +4342,23 @@ namespace DoNotBeLazy.Components
                 ScannerCompat.FoundSomething(scannerComp, ref next.MaxScanDays);
             }
 
+            if (carry.HasValue)
+            {
+                heldAfterHandOver.Add(pawn); // also when the player's order pauses it below
+            }
+
             // Section 81: a player's queued order is still ahead; the first job
             // would clear it.
             if (PlayersQueuedOrder(pawn, out Job ahead))
             {
                 PauseForPlayersOrder(pawn, next, ahead);
+                return;
+            }
+
+            if (carry.HasValue)
+            {
+                pausedForNeed[pawn] = carry.Value;
+                Logger.Order($"ORDER {OrderIdFor(pawn)} paused: {pawn.LabelShort} ({carry.Value.need}, joined paused)");
                 return;
             }
 
@@ -4453,6 +4475,7 @@ namespace DoNotBeLazy.Components
             if (!pawn.Spawned || pawn.jobs == null || !activeSweeps.ContainsKey(pawn))
             {
                 Logger.Message($"{pawn.LabelShort}: {held.Count} held queued step(s) not given back - the pawn no longer holds the order");
+                ReleaseStepClaims(pawn, held);
                 return;
             }
 
@@ -4464,12 +4487,25 @@ namespace DoNotBeLazy.Components
             Logger.Message($"{pawn.LabelShort}: gave back {held.Count} held queued step(s) after the need was served");
         }
 
+        // JobQueue.Extract releases nothing: a dropped step would keep its bench or item reserved for good.
+        private static void ReleaseStepClaims(Pawn pawn, List<QueuedJob> dropped)
+        {
+            foreach (QueuedJob qj in dropped)
+            {
+                if (qj?.job != null)
+                {
+                    pawn.ClearReservationsForJob(qj.job);
+                }
+            }
+        }
+
         private void DiscardHeldSteps(Pawn pawn)
         {
             List<QueuedJob> held = TakeHeldSteps(pawn);
             if (held != null && held.Count > 0)
             {
                 Logger.Message($"{pawn.LabelShort}: the pause ended without resuming - {held.Count} held queued step(s) dropped");
+                ReleaseStepClaims(pawn, held);
             }
 
             Job interrupted = TakeInterruptedJob(pawn, out _);
@@ -6797,6 +6833,8 @@ namespace DoNotBeLazy.Components
             Thing best = null;
             int bestShare = 0;
             float bestDist = float.MaxValue;
+            // still wanted less others' loads is the same for every stack of a line
+            var leftByLine = new Dictionary<object, int>();
             foreach (ThingDef def in VehicleCompat.WantedDefs(vehicle))
             {
                 foreach (Thing t in pawn.Map.listerThings.ThingsOfDef(def))
@@ -6805,14 +6843,23 @@ namespace DoNotBeLazy.Components
                     {
                         continue;
                     }
+                    // distance first, the count below walks the loading pawns
+                    float dist = (t.Position - pawn.Position).LengthHorizontalSquared;
+                    if (dist >= bestDist)
+                    {
+                        continue;
+                    }
                     object key = VehicleCompat.EntryKey(vehicle, t);
                     if (key == null || key == primaryKey)
                     {
                         continue;
                     }
-                    int left = VehicleCompat.StillWanted(vehicle, t, new Thing[0]) - VehicleClaims.OthersHold(pawn, vehicle, key);
-                    float dist = (t.Position - pawn.Position).LengthHorizontalSquared;
-                    if (left <= 0 || dist >= bestDist || !pawn.CanReserveAndReach(t, PathEndMode.ClosestTouch, Danger.Deadly)
+                    if (!leftByLine.TryGetValue(key, out int left))
+                    {
+                        left = VehicleCompat.StillWanted(vehicle, t, new Thing[0]) - VehicleCompat.OthersBringing(pawn, vehicle, key);
+                        leftByLine[key] = left;
+                    }
+                    if (left <= 0 || !pawn.CanReserveAndReach(t, PathEndMode.ClosestTouch, Danger.Deadly)
                         || !JobDriver_StuffAndHaul.CanPickUpAtLeastOne(pawn, t)
                         || !JobDriver_StuffAndHaul.CanReserveItem(pawn, t)
                         || JobDriver_StuffAndHaul.IsZeroProgressSuppressed(pawn, t))
@@ -6842,6 +6889,13 @@ namespace DoNotBeLazy.Components
         private Job WrapForVehicleStuffing(Pawn pawn, Job rawJob, WorkGiverDef workGiverDef, Thing persistentTarget)
         {
             VehicleClaims.LastRefusedByClaims = false;
+            // Section 83: Vehicle Framework's count includes others' loads (with
+            // Bot Buddies' postfix also DNBL claims), so a covered vehicle answers no job here
+            // and must not drop the pawn from the order (section 45).
+            if (rawJob == null && VehicleCompat.IsCargoLoadingWork(workGiverDef) && VehicleCompat.IsVehicle(persistentTarget))
+            {
+                VehicleClaims.LastRefusedByClaims = VehicleCompat.CoveredByOthers(pawn, persistentTarget);
+            }
             // Kill switch, dnbl-architecture.md section 18. Cheapest check
             // first - a static bool read, before touching the job.
             if (!DoNotBeLazyMod.Settings.stuffFirstHauling)
@@ -6921,7 +6975,7 @@ namespace DoNotBeLazy.Components
                 int wanted = VehicleCompat.StillWanted(persistentTarget, primary, new Thing[0]);
                 if (wanted >= 0)
                 {
-                    int others = VehicleClaims.OthersHold(pawn, persistentTarget, VehicleCompat.EntryKey(persistentTarget, primary));
+                    int others = VehicleCompat.OthersBringing(pawn, persistentTarget, VehicleCompat.EntryKey(persistentTarget, primary));
                     int share = wanted - others;
                     if (share <= 0)
                     {
@@ -7822,6 +7876,11 @@ namespace DoNotBeLazy.Components
                     return;
                 }
 
+                if (TryHandBackToMaker(pawn, order))
+                {
+                    return;
+                }
+
                 List<QueuedJob> heldSteps = TakeHeldSteps(pawn);
                 Job pausedJob = TakeInterruptedJob(pawn, out bool pausedWasOrderStep);
                 pausedForNeed.Remove(pawn);
@@ -8531,6 +8590,11 @@ namespace DoNotBeLazy.Components
                 return true;
             }
 
+            if (TryHandBackToMaker(pawn, order))
+            {
+                return true;
+            }
+
             List<QueuedJob> heldSteps = TakeHeldSteps(pawn);
             Job pausedJob = TakeInterruptedJob(pawn, out bool pausedWasOrderStep);
             pausedForNeed.Remove(pawn);
@@ -8544,6 +8608,7 @@ namespace DoNotBeLazy.Components
         // Resume lines. A pause that began on a draft says "resumed - undrafted".
         private void LogResume(Pawn pawn, PauseInfo paused, SweepOrder order)
         {
+            heldAfterHandOver.Remove(pawn);
             ClearFollowOnWork(pawn);
             if (paused.need == DraftPauseLabel)
             {
@@ -8729,6 +8794,12 @@ namespace DoNotBeLazy.Components
                 return;
             }
 
+            // 234.1b: a returned maker takes the bench between the replacement's jobs
+            if (order.WorkstationTarget != null && !appendBehindCurrentJob && !neverEndOrder && TryHandBackToMaker(pawn, order))
+            {
+                return;
+            }
+
             if (order.WorkstationTarget != null)
             {
                 // resuming (or continuing) a workstation order - always the
@@ -8853,7 +8924,7 @@ namespace DoNotBeLazy.Components
                 // anyone reading this line wants. Architecture section 15.
                 Logger.Message($"{pawn.LabelShort}: {DescribeJob(resumeJob)} at {order.WorkstationTarget.LabelShort} ({order.WorkGiverDef.defName}){resumed}{queuedNote}");
                 ourJob[pawn] = resumeJob;
-                GiveJob(pawn, resumeJob, appendBehindCurrentJob);
+                bool given = GiveJob(pawn, resumeJob, appendBehindCurrentJob);
 
                 // Review 2026-11-07, section 39: a job that throws while
                 // starting (a transport pod with a broken load list: vanilla's
@@ -8877,6 +8948,11 @@ namespace DoNotBeLazy.Components
                     {
                         Logger.Message($"{pawn.LabelShort}: starting the job at {order.WorkstationTarget.LabelShort} threw (throw {benchStreak} of {MaxGiveJobThrowsInARow})");
                     }
+                }
+                // after the maker really has the job (234.1b); last, it gives other pawns jobs
+                if (given)
+                {
+                    NoteMakerResumed(pawn, order);
                 }
                 return;
             }

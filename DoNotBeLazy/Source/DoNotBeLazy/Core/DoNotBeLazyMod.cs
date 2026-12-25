@@ -32,6 +32,9 @@ namespace DoNotBeLazy.Core
             // dnbl-architecture.md section 76; hand-applied in its own try.
             Patches.AlwaysUseInspectPatch.TryPatch(harmony);
 
+            // dnbl-architecture.md section 79; hand-applied, logs its own lines.
+            Patches.OperationReadyPatch.TryPatch(harmony);
+
             Logger.Message("Harmony patches applied.");
 
             // Kill switch state, once at load - dnbl-architecture.md

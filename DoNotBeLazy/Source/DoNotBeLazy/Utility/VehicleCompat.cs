@@ -437,6 +437,114 @@ namespace DoNotBeLazy.Utility
             return null;
         }
 
+        // ---- Loads others are bringing (section 83) ----
+
+        // The map's player pawns that could be on a load job (no animals),
+        // rebuilt once per tick. Jobs are read live, so one taken earlier in
+        // the same tick is seen.
+        private static readonly List<Pawn> loaders = new List<Pawn>();
+        private static Map loadersMap;
+        private static int loadersTick = -1;
+
+        private static List<Pawn> Loaders(Map map)
+        {
+            int now = Find.TickManager.TicksGame;
+            if (map != loadersMap || now != loadersTick)
+            {
+                loadersMap = map;
+                loadersTick = now;
+                loaders.Clear();
+                foreach (Pawn p in map.mapPawns.SpawnedPawnsInFaction(Faction.OfPlayer))
+                {
+                    if (!p.RaceProps.Animal)
+                    {
+                        loaders.Add(p);
+                    }
+                }
+            }
+            return loaders;
+        }
+
+        // Units of `entry` on the way in Vehicle Framework's own load jobs:
+        // colonists, slaves, mechs, Bot Buddies bots, anyone but `asker`. The
+        // carried stack; before pickup the least of job.count, the ground stack
+        // and one carry.
+        private static int OnVehicleLoadJobs(Pawn asker, Thing vehicle, TransferableOneWay entry)
+        {
+            Map map = vehicle?.Map;
+            List<TransferableOneWay> pending = CargoToLoad(vehicle);
+            if (map == null || pending == null)
+            {
+                return 0;
+            }
+            int total = 0;
+            foreach (Pawn other in Loaders(map))
+            {
+                Job job = other.CurJob;
+                if (other == asker || job == null || other.Map != map || job.targetB.Thing != vehicle
+                    || (job.def.defName != "LoadVehicle" && job.def.defName != "CarryItemToVehicle"))
+                {
+                    continue;
+                }
+                Thing item = job.targetA.Thing;
+                if (item == null || item.Destroyed || FindEntry(pending, item) != entry)
+                {
+                    continue;
+                }
+                int n = item.stackCount;
+                if (other.carryTracker.CarriedThing != item)
+                {
+                    if (job.count > 0)
+                    {
+                        n = Math.Min(n, job.count);
+                    }
+                    n = Math.Min(n, Math.Max(1, other.carryTracker.MaxStackSpaceEver(item.def)));
+                }
+                total += n;
+            }
+            return total;
+        }
+
+        // Units of the load-list entry `key` (EntryKey) that others are already
+        // bringing: DNBL pawns' claims plus Vehicle Framework load jobs. The
+        // two never overlap, and neither counts `pawn`'s own.
+        public static int OthersBringing(Pawn pawn, Thing vehicle, object key)
+        {
+            int total = VehicleClaims.OthersHold(pawn, vehicle, key);
+            if (key is TransferableOneWay entry)
+            {
+                total += OnVehicleLoadJobs(pawn, vehicle, entry);
+            }
+            return total;
+        }
+
+        // Is some entry that still asks for units wholly covered by what others
+        // bring? Vehicle Framework then offers nothing for it, which is not a failure.
+        // `every`: is that true of all of them (the menu says "everything").
+        public static bool CoveredByOthers(Pawn pawn, Thing vehicle, bool every = false)
+        {
+            List<TransferableOneWay> pending = CargoToLoad(vehicle);
+            if (pending == null)
+            {
+                return false;
+            }
+            bool any = false;
+            foreach (TransferableOneWay entry in pending)
+            {
+                if (entry.CountToTransfer <= 0)
+                {
+                    continue;
+                }
+                bool covered = OthersBringing(pawn, vehicle, entry) >= entry.CountToTransfer;
+                if (covered != every)
+                {
+                    return covered;   // any: found one. every: found one short
+                }
+                any = true;
+            }
+            return every && any;
+        }
+
         // How many more of `item` the vehicle's matching entry asks for,
         // less what `alreadyCarried` already holds for that same entry. -1
         // when the list cannot be read, so the caller does not cap at all.
@@ -473,7 +581,7 @@ namespace DoNotBeLazy.Utility
         // lowers that entry the way VF's own load job does. Returns the
         // number delivered. 0 with `reason` set when nothing went in;
         // `pendingLeft` is what the entry still asks for afterwards.
-        public static int DeliverToVehicle(Thing vehicle, Thing item, out int pendingLeft, out string reason)
+        public static int DeliverToVehicle(Pawn pawn, Thing vehicle, Thing item, out int pendingLeft, out string reason)
         {
             pendingLeft = 0;
             reason = null;
@@ -491,7 +599,17 @@ namespace DoNotBeLazy.Utility
 
             List<TransferableOneWay> pending = CargoToLoad(vehicle);
             TransferableOneWay entry = FindEntry(pending, item);
-            int count = Math.Min(item.stackCount, entry.CountToTransfer);
+            // Leave room for what VF load jobs are bringing for this line. A claim
+            // is tied to the old entry object, so after cancel and re-order
+            // others were sized without it. If their job fails the line still
+            // owes it and it is offered again.
+            int count = Math.Min(item.stackCount, entry.CountToTransfer - OnVehicleLoadJobs(pawn, vehicle, entry));
+            if (count <= 0)
+            {
+                reason = "others are already bringing what it still wants";
+                pendingLeft = entry.CountToTransfer;
+                return 0;
+            }
             int before = item.stackCount;
             ThingOwner source = item.holdingOwner;
 
